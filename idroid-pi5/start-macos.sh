@@ -117,10 +117,10 @@ if jobs.get(k) != job:
 try: look = set(open("/tmp/macos-diag").read().split())
 except OSError: look = set()
 for k, j in jobs.items():
-    l = j.get("Label", ""); e = j.get("EnvironmentVariables") or {}; have = "OS_ACTIVITY_DT_MODE" in e
+    l = j.get("Label", ""); e = j.get("EnvironmentVariables") or {}; have = "OS_ACTIVITY_MODE" in e
     if (l in look) == have: continue
-    if l in look: j["EnvironmentVariables"] = {**e, "OS_ACTIVITY_DT_MODE": "YES"}; j["StandardErrorPath"] = f"/private/tmp/diag-{l}.log"
-    else: e.pop("OS_ACTIVITY_DT_MODE"); j["EnvironmentVariables"] = e; j.pop("StandardErrorPath", None)
+    if l in look: j["EnvironmentVariables"] = {**e, "OS_ACTIVITY_DT_MODE": "YES", "OS_ACTIVITY_MODE": "debug"}; j["StandardErrorPath"] = f"/private/tmp/diag-{l}.log"
+    else: e.pop("OS_ACTIVITY_DT_MODE", None); e.pop("OS_ACTIVITY_MODE", None); j["EnvironmentVariables"] = e; j.pop("StandardErrorPath", None)
     with open(root + k, "wb") as f: plistlib.dump(j, f)
     os.chmod(root + k, 0o644); back += 1
 if back: print("services:", back, "came back or are new")
@@ -219,15 +219,24 @@ if [ "$GPU_MODE" = "v3d" ]; then
     </dev/null >/opt/idroid/web-panel.log 2>&1 &
   echo $! > /opt/idroid/web-panel.pid
 
-  # Folder icons are coloured by a program that needs a complete Metal, which V3D's plug-in is not: without one they stay
-  # empty. That one program gets the software renderer; macOS keeps the icons it made.
+  # Finder puts folder icons together itself, with Metal, and the plug-in of the Pi's GPU serves WindowServer alone: the icons
+  # stayed empty. Programs named in SOFT_METAL get the complete software renderer instead ("" turns it off).
   ICONS=()
-  if [ "${ICON_METAL:-0}" = 1 ] && [ -x /opt/idroid/gpu/bin/gpu-host ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
+  SOFT_METAL=${SOFT_METAL-iconservicesagent Finder}
+  if [ -n "$SOFT_METAL" ] && [ -x /opt/idroid/gpu/bin/gpu-host ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
     LP_NUM_THREADS=2 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json setsid nice -n 5 /opt/idroid/gpu/bin/gpu-host --surface-ram 64 \
       /tmp/idroid-gpu.sock </dev/null >/opt/idroid/gpu-host.log 2>&1 &
     echo $! > /opt/idroid/gpu-host.pid
     for i in $(seq 1 20); do [ -S /tmp/idroid-gpu.sock ] && break; sleep 0.5; done
-    if [ -S /tmp/idroid-gpu.sock ]; then ICONS=(--gpu /tmp/idroid-gpu.sock --gpu-only iconservicesagent); else echo "icons: no software renderer, folders stay without"; fi
+    if [ -S /tmp/idroid-gpu.sock ]; then ICONS=(--gpu /tmp/idroid-gpu.sock); for n in $SOFT_METAL; do ICONS+=(--gpu-only "$n"); done; else echo "icons: no software renderer, folders stay without"; fi
+  fi
+
+  # macOS keeps the icons it made, empty ones too: when the way they are made changes, it has to make them again
+  MADE_BY="v3d;soft=$SOFT_METAL;3"
+  if [ "$(cat /opt/idroid/icons.made-by 2>/dev/null)" != "$MADE_BY" ]; then
+    rm -rf /opt/idroid/root/Library/Caches/com.apple.iconservices.store
+    find /opt/idroid/root/private/var/folders -maxdepth 4 -type d -name com.apple.iconservices -path '*/C/*' -exec rm -rf {} + 2>/dev/null || true
+    echo "$MADE_BY" > /opt/idroid/icons.made-by; echo "icons: will be made again"
   fi
 
   setsid /usr/local/bin/ikernel \

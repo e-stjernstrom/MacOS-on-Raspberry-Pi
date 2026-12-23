@@ -100,3 +100,7 @@ launchd then promises to start them and never can, so the caller waits for ever.
   `refusal:` in `malum_gpud.log`. The learner now checks names against the library (`--lib`) and drops wrong lines at the start.
 - **System programs tell what they do** with `OS_ACTIVITY_DT_MODE=YES` and a `StandardErrorPath` in their job. Write the labels into
   `/tmp/macos-diag` on the Pi before a start; the logs are `/private/tmp/diag-LABEL.log`.
+- **Empty folder icons:** `iconservicesagent` puts them together with Metal (and lets go of the GPU after 3 s, so a look at its libraries
+  shows nothing). The V3D plug-in serves WindowServer alone. It gets the software renderer now: `SOFT_METAL` in `start-macos.sh`.
+- `ikernel` made the `RgfxAccelerator` node before the program's name was known, so `--gpu-only` never chose the other plug-in.
+- macOS keeps the icons it made, empty ones too (`/Library/Caches/com.apple.iconservices.store`). Clear them when the way changes.

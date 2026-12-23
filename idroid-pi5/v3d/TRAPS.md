@@ -164,3 +164,19 @@ Scope: any V3D 7.1 board with Mesa's Gallium driver, unless a line says otherwis
   driver patch copies through a buffer of its own.
 - **16 lanes ask for 16 textures, 15 get the first one's.** The TMU takes a parameter from a register in lane 0 only. The patch moves the
   address there (`BALLOT`, `SHUFFLE`). `v3d/vktest/t.c` checks it.
+
+## Signed branches, crypto and the first minute without a network (24 December, fourth part)
+
+Scope: Arm boards without pointer authentication (FEAT_PAuth), such as every Cortex-A76. All figures are from a Pi 5.
+
+- **Each call in JavaScript's compiled code trapped** (`BLRAB`, `RETAB`, `BRAB`, about 1.3 microseconds each). `ikernel` now writes the plain
+  form over the word at its first trap. Two million times `%`: 2669 ms to 60 ms; array index from a double: 8553 to 379; `Math.round`: 1404 to
+  38. Same results.
+- **So did each call inside `libcorecrypto`.** iDroid leaves that library alone because `cc_fips_test` hashes it at each start. It still does:
+  the file and the test's own memory stay as they are, and only programs that use it much get plain words, in their own memory. Twenty P-256
+  signatures made and checked: 2485 ms to 36 ms; 20000 HMAC-SHA256: 713 to 19.
+- **Measure speed on the board itself.** Another Arm computer may have these instructions in hardware without listing them in `/proc/cpuinfo`.
+  Look for `trapped, the 100000th of its kind` in `ikernel.log`. Two such lines at the start come from the self-test.
+- **No name lookups for the first minute.** `configd` asks for the router's hardware address through `/dev/bpf` before it publishes the network,
+  and `ikernel`'s stand-in never answered. It now answers from Linux's table: network after 8 s, 69 s before.
+- **`killall` failed** (`could not get size from sysctl(KERN_PROC)`): `ikernel` had no process list. It has now. `top` does not work yet.

@@ -54,7 +54,7 @@ launchd then promises to start them and never can, so the caller waits for ever.
 ## Memory (4 GB)
 
 - About 200 macOS processes take some 30 MB each, whether they do anything or not. Every service that is not needed counts.
-- `SetStoreUpdateService.xpc` (Siri's word index) runs once **per program**: 13 copies, about 400 MB. Moved aside.
+- `SetStoreUpdateService.xpc` (Siri's word index) runs once **per program**: 13 copies, about 400 MB. It has to stay, see below.
 - macOS's pages compress about 5:1. With 2 GB of zram, 1 GB went to the swap file on the SD card and everything waited for it.
   With 4 GB more zram the card's swap stays empty.
 - `ikernel` keeps shared memory in files in `/opt/idroid/.ikernel-shm`. On the SD card they are written out all the time:
@@ -65,7 +65,7 @@ launchd then promises to start them and never can, so the caller waits for ever.
 
 ## Chess
 
-- Opens, draws its 3D board on the GPU and plays (checked: e2–e4, answered e7–e5).
+- Opens, draws its 3D board (on the CPU, through its OpenGL path, as far as we can tell) and plays (checked: e2–e4, answered e7–e5).
 - "Cannot Connect" over the board is Game Center's sign-in page. Without the job `com.apple.gamed` it does not appear.
 
 ## Working on it
@@ -93,4 +93,10 @@ launchd then promises to start them and never can, so the caller waits for ever.
 - **No menu bar until someone clicks.** After login no program is the active one. A launch agent runs `open -b com.apple.finder` once.
   `lsappinfo setfront` is refused (-54).
 - **Do not remove `SetStoreUpdateService.xpc`** to save memory: MenuBarAgent and loginwindow each keep a thread waiting for its answer.
-- **60 seconds of "ondemand mode" after login** (see launchd.log): loginwindow waits for `com.apple.desktop.ready`. Open.
+- **60 seconds of "ondemand mode" after login:** loginwindow waits for WindowServer's `kCGSServerPersistentCheckinComplete` with a fixed
+  timer of 60 s; it never comes here. (`com.apple.desktop.ready` does come, after 13 s.) `start-macos.sh` changes the constant to 8 s.
+- **A wrong line in the shader list leaves out draws for good.** `learn-shaders.py` had missed one "spec" line and stored a made function
+  (`TcimXhf_Icir`) as if the library had it. malum_gpud then refuses each draw with it, in every frame and after every restart. Look for
+  `refusal:` in `malum_gpud.log`. The learner now checks names against the library (`--lib`) and drops wrong lines at the start.
+- **System programs tell what they do** with `OS_ACTIVITY_DT_MODE=YES` and a `StandardErrorPath` in their job. Write the labels into
+  `/tmp/macos-diag` on the Pi before a start; the logs are `/private/tmp/diag-LABEL.log`.

@@ -113,6 +113,16 @@ if jobs.get(k) != job:
     jobs[k] = job; back += 1
     with open(root + k, "wb") as f: plistlib.dump(job, f)
     os.chmod(root + k, 0o644)
+# With the file /tmp/macos-diag on the Pi (one job label a line) these programs write their own log lines to /private/tmp/diag-LABEL.log
+try: look = set(open("/tmp/macos-diag").read().split())
+except OSError: look = set()
+for k, j in jobs.items():
+    l = j.get("Label", ""); e = j.get("EnvironmentVariables") or {}; have = "OS_ACTIVITY_DT_MODE" in e
+    if (l in look) == have: continue
+    if l in look: j["EnvironmentVariables"] = {**e, "OS_ACTIVITY_DT_MODE": "YES"}; j["StandardErrorPath"] = f"/private/tmp/diag-{l}.log"
+    else: e.pop("OS_ACTIVITY_DT_MODE"); j["EnvironmentVariables"] = e; j.pop("StandardErrorPath", None)
+    with open(root + k, "wb") as f: plistlib.dump(j, f)
+    os.chmod(root + k, 0o644); back += 1
 if back: print("services:", back, "came back or are new")
 if gone or back:
     mode = os.stat(p).st_mode & 0o7777
@@ -137,6 +147,23 @@ if os.path.isdir(x + ".off/SetStoreUpdateService.xpc") and not os.path.exists(x 
 for f in ("System/Library/LaunchAgents/dev.idroid.front.plist", "private/var/idroid-front.sh"):  # of an earlier version
     if os.path.exists(os.path.join(root, f)): os.remove(os.path.join(root, f))
 print("services:", len(gone), "left the list,", moved, "files moved aside,", len(jobs), "stay")
+PYEOF
+
+# loginwindow waits 60 s for WindowServer to say that all restored programs are there, which never comes here; control centre,
+# input menu and login items start only after that. 8 s instead: Finder is there after about 4. The original stays as .orig.
+python3 - $R/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow << 'PYEOF' || echo "loginwindow: not changed"
+import os, shutil, struct, sys
+p = sys.argv[1]; b = open(p, "rb").read()
+# mov x8, #60.0; fmov d0, x8; mov x2, x19 (as in registerForPersistenceAllAppsNotificationAndSetTimer)
+code = lambda top: struct.pack("<3I", 0xD2E00008 | top << 5, 0x9E670100, 0xAA1303E2)
+n = b.count(code(0x404E))
+if n == 2:   # one for each of the two processor kinds in the file
+    st = os.stat(p)
+    if not os.path.exists(p + ".orig"): shutil.copy2(p, p + ".orig")
+    with open(p + ".new", "wb") as f: f.write(b.replace(code(0x404E), code(0x4020)))
+    os.chmod(p + ".new", st.st_mode & 0o7777); os.chown(p + ".new", st.st_uid, st.st_gid); os.replace(p + ".new", p)
+    print("loginwindow: waits 8 s instead of 60")
+elif b.count(code(0x4020)) != 2: print("loginwindow: the place was not found", n)
 PYEOF
 
 # New Finder windows open the home folder: "Recents" asks the search index, which is off here, and never ends loading.
@@ -165,6 +192,10 @@ if [ "$GPU_MODE" = "v3d" ]; then
   : > /opt/idroid/malum_gpud.log
   # for finding drawing mistakes: with this file there, what macOS draws is kept for replaying
   if [ -e /opt/idroid/record ]; then export MALUM_RECORD=/opt/idroid/stream.bin; fi
+  # first takes wrong entries out of the list: malum_gpud would leave out their draws for good
+  pkill -f learn-shaders.py || true
+  python3 /opt/idroid/learn-shaders.py /opt/idroid/root/private/tmp/malum_shaders /opt/idroid/shader-constants.json \
+    /opt/idroid/quartzcore.manifest --once --lib "$LIB" || true
   # started before macOS, so that its shaders are ready early; started again if it ever stops
   MESA_SHADER_CACHE_DIR=/opt/idroid/shader-cache setsid bash -c '
     for n in 1 2 3 4 5; do /opt/idroid/malum_gpud "$0" /opt/idroid/quartzcore.manifest; echo "malum_gpud ended ($?), start $n"; sleep 1; done
@@ -172,7 +203,7 @@ if [ "$GPU_MODE" = "v3d" ]; then
   # adds the shaders macOS makes later (a new window, a menu) to the list malum_gpud draws with
   pkill -f learn-shaders.py || true
   setsid python3 /opt/idroid/learn-shaders.py /opt/idroid/root/private/tmp/malum_shaders /opt/idroid/shader-constants.json \
-    /opt/idroid/quartzcore.manifest </dev/null >/opt/idroid/learn-shaders.log 2>&1 &
+    /opt/idroid/quartzcore.manifest --lib "$LIB" </dev/null >/opt/idroid/learn-shaders.log 2>&1 &
   sleep 3
   if ! grep -q "^listening" /opt/idroid/malum_gpud.log; then
     echo "v3d: the GPU program did not start (see malum_gpud.log), using hybrid"

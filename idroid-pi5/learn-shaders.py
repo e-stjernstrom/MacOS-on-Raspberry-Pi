@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""learn-shaders.py CAPTURE_DIR CONSTANTS.json MANIFEST [--once]
+"""learn-shaders.py CAPTURE_DIR CONSTANTS.json MANIFEST [--once] [--lib DEFAULT.METALLIB]
 The graphics plug-in writes each shader CoreAnimation makes into CAPTURE_DIR. This turns them
 into MANIFEST lines for malum_gpud (S: a function and its constants, P: a pipeline), adding to
 what the file has, while macOS runs. The rules are those of malum-metal's rwa/mk_manifest.py."""
@@ -9,6 +9,13 @@ names = json.load(open(consts))
 SZ = {"Bool": "B", "UChar": "B", "Char": "b", "UShort": "H", "Short": "h", "UInt": "I", "Int": "i", "Float": "f", "Half": "H"}
 CONST = re.compile(r'"(name|index): ([A-Za-z0-9_]+); type: MTLDataType([A-Za-z0-9]+); value: \(([^)]*)\)"')
 S, P, base_of, pending, psos = {}, {}, {}, set(), {}
+# The functions the library really has. A made one (TcimXhf_Icir) whose "spec" line was missed must not be taken for one:
+# malum_gpud finds no code for it and leaves out its draws, and the entry would stay in the file for good.
+lib = None
+if "--lib" in sys.argv:
+    b = open(sys.argv[sys.argv.index("--lib") + 1], "rb").read()
+    lib = {m[1].decode() for m in re.finditer(rb"NAME..([A-Za-z_][A-Za-z0-9_.]*)\0", b, re.S)}
+missed = set()
 
 
 def encode(t, vals):
@@ -23,6 +30,11 @@ def load():
             t = l.split()
             if len(t) >= 3:
                 (S if t[0] == "S" else P).setdefault(t[1], l.strip())
+    if lib:
+        for n in [n for n, l in S.items() if l.split()[2] not in lib]:
+            print("dropped, no such function:", S.pop(n)[:80], flush=True)
+        for n in [n for n, l in P.items() if l.split()[2] not in S or l.split()[3] not in S]:
+            print("dropped with it:", n, flush=True); del P[n]
 
 
 def save():
@@ -50,8 +62,11 @@ def feed(line):
         if name != "-" and name not in S:
             base_of[name] = kv["base"]
             pending.add(name)
-    elif p[2] == "fn" and p[3] == "L1" and len(p) >= 5 and p[4] not in base_of:
-        S.setdefault(p[4], f"S {p[4]} {p[4]}")
+    elif p[2] == "fn" and p[3] == "L1" and len(p) >= 5 and p[4] not in base_of and p[4] not in S:
+        if lib and p[4] not in lib:
+            missed.add(p[4])
+        else:
+            S[p[4]] = f"S {p[4]} {p[4]}"
     elif p[2] == "pso":
         v, f = kv.get("v", ""), kv.get("f", "")
         if v.startswith("L1:") and f.startswith("L1:") and kv["label"] not in P:
@@ -85,14 +100,15 @@ def settle():
 
 def main():
     load()
-    pos, rest, saved, idx = 0, b"", (len(S), len(P)), os.path.join(cap, "index.txt")
+    pos, rest, saved, idx, file, again = 0, b"", (-1, -1), os.path.join(cap, "index.txt"), None, set()
     while True:
         try:
-            size = os.path.getsize(idx)
+            st = os.stat(idx); size = st.st_size
         except OSError:
-            size = 0
-        if size < pos:
-            pos, rest = 0, b""
+            st, size = None, 0
+        if size < pos or (st and file not in (None, st.st_ino)) or missed - again:  # a new file, or a line was missed
+            pos, rest = 0, b""; again |= missed; missed.clear()
+        file = st and st.st_ino
         if size > pos:
             with open(idx, "rb") as f:
                 f.seek(pos)

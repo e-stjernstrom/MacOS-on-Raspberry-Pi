@@ -108,3 +108,8 @@ launchd then promises to start them and never can, so the caller waits for ever.
   several command buffers. The plug-in showed the screen texture at every commit. Now a commit only notes it, and the display's
   `SwapEnd`, which ikernel reports through method 32 of the V3D client, shows it.
 - A replay must ask for the pixels (`want` in the shared page) and clear the shared picture first, or it saves the picture of the run before.
+- **Specks at rounded corners and in shadows:** QuartzCore draws a map of distances to the corner and tests each result for NaN by its
+  bits (`(x & 0x7c00) == 0x7c00` on a half). The translator widens halves to floats, so the test read the middle of a float's
+  mantissa, and about one pixel in 32 became distance 0. `w16_views` now writes such changes of view out through `pack_half` before
+  `widen_16bit`. It must leave `mov`, `vec` and `bcsel` alone: NIR types their operands uint, but they only carry the value.
+  Checked: replay (137 to 29 marks at the Dock's corner, the rest are icon edges) and on the Pi, no draw refused.

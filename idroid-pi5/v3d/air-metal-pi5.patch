@@ -1,3 +1,4 @@
+diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
 --- a/src/compiler/air/air_metal.c
 +++ b/src/compiler/air/air_metal.c
 @@ -52,6 +52,7 @@
@@ -100,7 +101,122 @@
        nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[nir_instr_as_alu(p)->op].output_type);
        if (base == nir_type_int || base == nir_type_uint)
           return true;
-@@ -2716,6 +2742,19 @@
+@@ -564,6 +590,98 @@
+    return size == 8 || size == 16 ? nir_alu_type_get_base_type(t) | 32 : t;
+ }
+ 
++/* What made a 16-bit value: 1 a float, 0 an integer, -1 it does not say (its readers do) */
++static int
++w16_made_as(nir_def *def, unsigned depth)
++{
++   nir_instr *in = nir_def_instr(def);
++   if (in->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(in);
++      nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type);
++      if (base == nir_type_float)
++         return 1;
++      const bool passes = alu->op == nir_op_mov || alu->op == nir_op_bcsel || nir_op_is_vec(alu->op);
++      if (!passes)
++         return alu->op == nir_op_unpack_32_2x16_split_x || alu->op == nir_op_unpack_32_2x16_split_y ||
++                alu->op == nir_op_unpack_32_2x16 ? -1 : 0;
++      if (depth >= 4)
++         return -1;
++      for (unsigned i = alu->op == nir_op_bcsel; i < nir_op_infos[alu->op].num_inputs; i++) {
++         int m = w16_made_as(alu->src[i].src.ssa, depth + 1);
++         if (m >= 0)
++            return m;
++      }
++   } else if (in->type == nir_instr_type_phi && depth < 4) {
++      nir_foreach_phi_src(src, nir_instr_as_phi(in)) {
++         int m = w16_made_as(src->src.ssa, depth + 1);
++         if (m >= 0)
++            return m;
++      }
++   } else if (in->type == nir_instr_type_tex) {
++      return nir_alu_type_get_base_type(nir_instr_as_tex(in)->dest_type) == nir_type_float;
++   }
++   return -1;
++}
++
++/* A half whose BITS are read -- QuartzCore's test for a NaN or an infinity is (bits & 0x7c00) == 0x7c00 -- or bits read as a
++ * half. Widened, the value is a float32 and its bits are others: the test then looked at five bits in the middle of the
++ * mantissa, and about one pixel in 32 of a corner's distance was taken for a NaN and became 0 (the specks at the Dock's and
++ * the shadows' corners). The change of view is written out here, through pack_half and unpack_half, which are 32-bit. */
++static bool
++w16_views(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      bool here = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            const nir_op_info *info = &nir_op_infos[alu->op];
++            if (alu->op == nir_op_pack_32_2x16_split || alu->op == nir_op_pack_32_2x16)
++               continue; /* widen_16bit packs a float as its half */
++            /* NIR calls the operands of these uint, and they only carry them: who reads the result decides */
++            if (alu->op == nir_op_mov || alu->op == nir_op_bcsel || nir_op_is_vec(alu->op))
++               continue;
++            for (unsigned i = 0; i < info->num_inputs; i++) {
++               nir_def *v = alu->src[i].src.ssa;
++               if (v->bit_size != 16)
++                  continue;
++               nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
++               const bool as_int = base == nir_type_int || base == nir_type_uint;
++               if (nir_def_instr(v)->type == nir_instr_type_load_const) {
++                  /* one constant can be a number here and bits there: a copy for each reader */
++                  b.cursor = nir_before_instr(instr);
++                  nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(v));
++                  nir_src_rewrite(&alu->src[i].src, nir_build_imm(&b, v->num_components, 16, lc->value));
++                  here = true;
++                  continue;
++               }
++               if ((!as_int && base != nir_type_float) || info->input_types[i] == nir_type_invalid)
++                  continue;
++               const int made = w16_made_as(v, 0);
++               if (made < 0 || made == !as_int)
++                  continue;
++               b.cursor = nir_before_instr(instr);
++               nir_def *c[NIR_MAX_VEC_COMPONENTS];
++               for (unsigned k = 0; k < v->num_components; k++) {
++                  nir_def *ch = nir_channel(&b, v, k);
++                  c[k] = as_int ? nir_u2u16(&b, nir_pack_half_2x16_split(&b, nir_f2f32(&b, ch), nir_imm_float(&b, 0.0f)))
++                                : nir_f2f16(&b, nir_channel(&b, nir_unpack_half_2x16(&b, nir_u2u32(&b, ch)), 0));
++               }
++               nir_src_rewrite(&alu->src[i].src, nir_vec(&b, c, v->num_components));
++               here = true;
++            }
++         }
++      }
++      nir_progress(here, impl, nir_metadata_control_flow);
++      progress |= here;
++   }
++   return progress;
++}
++
+ static bool
+ widen_16bit(nir_shader *nir)
+ {
+@@ -1220,6 +1338,7 @@
+       NIR_PASS(_, nir, nir_lower_pack);
+       NIR_PASS(_, nir, nir_opt_copy_prop);
+       NIR_PASS(_, nir, nir_opt_dce);
++      NIR_PASS(_, nir, w16_views);
+       NIR_PASS(_, nir, widen_16bit);
+       /* nor a fused multiply-add: TGSI's MAD is not one, and nir_to_tgsi has no case for ffma
+        * ("Unknown NIR opcode: ffma", QuartzCore's simple_rim_lpf): split, as for llvmpipe below */
+@@ -1249,6 +1368,7 @@
+       NIR_PASS(_, nir, nir_lower_pack);
+       NIR_PASS(_, nir, nir_opt_copy_prop);
+       NIR_PASS(_, nir, nir_opt_dce);
++      NIR_PASS(_, nir, w16_views);
+       NIR_PASS(_, nir, widen_16bit);
+       NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
+       NIR_PASS(_, nir, nir_opt_dce);
+@@ -2716,6 +2836,19 @@
     return texture_of_shape(device, shape, NULL, why, why_size);
  }
  
@@ -120,7 +236,7 @@
  struct rwa_texture *
  rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
                           int surface_id, unsigned offset, unsigned row_bytes, char *why,
-@@ -4296,6 +4335,27 @@
+@@ -4296,6 +4429,27 @@
   * threadgroup size into the code, so the shader as translated has to stay untouched for
   * the next size.
   */
@@ -148,7 +264,7 @@
  static void *
  compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
                    char *why, size_t why_size)
-@@ -4308,6 +4368,7 @@
+@@ -4308,6 +4462,7 @@
     if (compute->cso && compute->cso_block[0] == block[0] &&
         compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
         compute->cso_guarded == guarded &&
@@ -156,7 +272,7 @@
         (!compute->info.compares_buffers ||
          !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
         (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
-@@ -4334,6 +4395,9 @@
+@@ -4334,6 +4489,9 @@
     fold_buffer_ids(cs, compute->buffer_ids);
     if (guarded)
        guard_grid(cs, (unsigned)grid_slot);
@@ -166,7 +282,7 @@
  
     finalize_for_gallium(cs, device->screen);
  
-@@ -4362,7 +4426,9 @@
+@@ -4362,7 +4520,9 @@
        struct pipe_compute_state_object_info si = { 0 };
        device->pipe->get_compute_state_info(device->pipe, cso, &si);
        unsigned threads = block[0] * block[1] * block[2];
@@ -177,7 +293,7 @@
           say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the "
                              "compiled shader takes at most %u: it uses too many "
                              "registers for a group that large", threads, si.max_threads);
-@@ -4377,6 +4443,7 @@
+@@ -4377,6 +4537,7 @@
     compute->cso_block[2] = block[2];
     memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
     compute->cso_guarded = guarded;
@@ -185,7 +301,7 @@
     memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
     return cso;
  }
-@@ -5459,7 +5526,7 @@
+@@ -5459,7 +5620,7 @@
        h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
     }
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -194,7 +310,7 @@
     for (unsigned i = 0; i < fb.nr_cbufs; i++) {
        if (!color[i])
           continue;
-@@ -5532,7 +5599,12 @@
+@@ -5532,7 +5693,12 @@
              size[0], size[1], MAX2(size[2], 1u), &box);
     /* a multisample source into a one-sample destination is a resolve, which only a blit does */
     if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
@@ -208,7 +324,7 @@
        pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
                                   layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
                                   src_level, &box);
-@@ -5554,6 +5626,22 @@
+@@ -5554,6 +5720,22 @@
     return 0;
  }
  
@@ -231,7 +347,7 @@
  int
  rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
                  size_t dst_offset, size_t size, char *why, size_t why_size)
-@@ -5795,6 +5883,16 @@
+@@ -5795,6 +5977,16 @@
        }
     }
  
@@ -248,7 +364,7 @@
     void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
     if (!cso)
        return -1;
-@@ -5833,7 +5931,7 @@
+@@ -5833,7 +6025,7 @@
     pipe->launch_grid(pipe, &grid);
     /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
      * here as after a draw) */
@@ -257,7 +373,7 @@
        pipe->flush(pipe, NULL, 0);
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
-@@ -5842,7 +5940,8 @@
+@@ -5842,7 +6034,8 @@
      * and call it a result. rwa_finish is for a caller that wants to wait again, or to
      * wait for work dispatched through another pipeline of the same device.
      */
@@ -267,7 +383,7 @@
     unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
     return rc;
  }
-@@ -5853,6 +5952,25 @@
+@@ -5853,6 +6046,25 @@
     return finish_or_say_why(device, false, "work", why, why_size);
  }
  
@@ -293,7 +409,7 @@
  /*
   * ---------------------------------------------------------------------------------------
   * Drawing.
-@@ -7261,6 +7379,18 @@
+@@ -7261,6 +7473,18 @@
      * compute state there is no threadgroup size to recompile for
      */
     void *vs_cso, *fs_cso;
@@ -312,7 +428,7 @@
     void *blend, *dsa, *rast, *rast_scissor, *velem;
     /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
      * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
-@@ -7510,6 +7640,185 @@
+@@ -7510,6 +7734,185 @@
     return cso;
  }
  
@@ -498,7 +614,7 @@
  /* A pipeline's stage given back: deleted when no other pipeline has it (make_stage_cso). */
  static void
  release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
-@@ -8851,11 +9160,14 @@
+@@ -8851,11 +9254,14 @@
     lib_pipe_enter();
     locked = true;
     double t_cso = cost_now_ms();
@@ -516,7 +632,7 @@
        goto fail;
     t_cso = cost_now_ms();
     render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
-@@ -9083,6 +9395,13 @@
+@@ -9083,6 +9489,13 @@
        pipe->bind_vs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_VERTEX, render->vs_cso);
     }
@@ -530,7 +646,7 @@
     if (render->fs_cso) {
        pipe->bind_fs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_FRAGMENT, render->fs_cso);
-@@ -9216,6 +9535,14 @@
+@@ -9216,6 +9629,14 @@
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  char *why, size_t why_size)
  {
@@ -545,7 +661,7 @@
     struct rwa_device *device = render->device;
     struct pipe_context *pipe = device->pipe;
     const char *fname = render->finfo.entry_point ? render->finfo.entry_point
-@@ -9510,7 +9837,9 @@
+@@ -9510,7 +9931,9 @@
      * description held by value in the framebuffer state (no create_surface, no reference to
      * give back): the texture, its format, level 0 and layer 0.
      */
@@ -556,7 +672,7 @@
      * drivers take the pass's sample count off the attachments instead
      * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
      * field left at zero that happens to mean "one sample" is a thing to be found out by
-@@ -9518,7 +9847,7 @@
+@@ -9518,7 +9941,7 @@
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                          .nr_cbufs = draw->color_count,
@@ -565,7 +681,7 @@
     for (unsigned i = 0; i < draw->color_count; i++) {
        fb.cbufs[i].texture = draw->color[i]->res;
        fb.cbufs[i].format = TEXFMT(draw->color[i]);
-@@ -9589,7 +9918,7 @@
+@@ -9589,7 +10012,7 @@
     pipe->bind_rasterizer_state(pipe, rast);
     pipe->bind_vs_state(pipe, render->vs_cso);
     void *probe_fs = (probe_flags() & 2) ? probe_white_fs(device) : NULL;
@@ -574,7 +690,7 @@
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -9829,7 +10158,7 @@
+@@ -9829,7 +10252,7 @@
         * finish metal_sync=1 waits for does. (The black ground once laid to its absence was a run
         * too short to reach the fourth frame: Documentation/metal-glass.md. The phone's GPU is not
         * touched.) */
@@ -583,6 +699,7 @@
           pipe->flush(pipe, NULL, 0);
     }
  
+diff --git a/src/compiler/air/air_metal.h b/src/compiler/air/air_metal.h
 --- a/src/compiler/air/air_metal.h
 +++ b/src/compiler/air/air_metal.h
 @@ -629,6 +629,8 @@

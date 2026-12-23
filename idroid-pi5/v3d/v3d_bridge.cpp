@@ -38,6 +38,7 @@ struct BoInfo {
   uint32_t iosurface_id = 0;
   void* iosurface_base = nullptr;
   size_t copy_len = 0;
+  std::vector<uint64_t> guest_vas;  // where the program has it mapped
 };
 
 struct RavynV3dInfoOut {
@@ -270,6 +271,9 @@ int32_t call_method(uint32_t selector,
       auto it = g_bos.find(h);
       if (it == g_bos.end()) return kNotFound;
       if (it->second.host_cpu) munmap(it->second.host_cpu, it->second.size);
+      // The program's own mapping too: left in place it kept the memory after the handle was closed, and GPU
+      // memory is pinned. WindowServer lost 2 GB of 4 to this within ten minutes.
+      for (uint64_t va : it->second.guest_vas) vm::release(va, it->second.size);
       drm_gem_close gc{h, 0};
       ioctl(g_fd, DRM_IOCTL_GEM_CLOSE, &gc);
       g_bos.erase(it);
@@ -462,7 +466,7 @@ int32_t map_memory(uint32_t memory_type, uint64_t* addr_out, uint64_t* size_out)
   }
   auto it = g_bos.find(handle);
   if (it == g_bos.end()) return kNotFound;
-  const BoInfo& bo = it->second;
+  BoInfo& bo = it->second;
   uint64_t guest_va = vm::allocate(bo.size);
   if (!guest_va) return kNoMem;
   void* m = mmap(reinterpret_cast<void*>(guest_va), bo.size, PROT_READ | PROT_WRITE,
@@ -471,6 +475,7 @@ int32_t map_memory(uint32_t memory_type, uint64_t* addr_out, uint64_t* size_out)
     vm::release(guest_va, bo.size);
     return kIoErr;
   }
+  bo.guest_vas.push_back(guest_va);
   *addr_out = guest_va;
   *size_out = bo.size;
   return kOk;

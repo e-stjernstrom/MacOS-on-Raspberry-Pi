@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
+#include <malloc.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -31,6 +32,7 @@
 #include "util/ralloc.h"
 #include "malum_gpu_proto.h"
 
+static struct air_metallib qc_lib;
 /* ---- manifest -------------------------------------------------------------------------------------------------- */
 struct spec {
     char name[96], base[64];
@@ -39,7 +41,7 @@ struct spec {
     void *bc;
     size_t bcsize;
 };
-static struct spec specs[256];
+static struct spec specs[2048];
 static unsigned nspecs;
 
 struct pipe_ent {
@@ -47,7 +49,7 @@ struct pipe_ent {
     struct spec *v, *fs;
     struct rwa_render_shape shape;
 };
-static struct pipe_ent pipes[256];
+static struct pipe_ent pipes[2048];
 static unsigned npipes;
 
 enum pipeline_state { PIPE_QUEUED, PIPE_BUILDING, PIPE_READY };
@@ -63,10 +65,11 @@ struct rcache {
     unsigned ntd;
     char why[600];
 };
-static struct rcache rcaches[512];
+static struct rcache rcaches[4096];
 static unsigned nrcache, nwarm;
 static pthread_mutex_t pipeline_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pipeline_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pipeline_done = PTHREAD_COND_INITIALIZER;
 
 /* RWA takes this lock during the Gallium phase of creation. AIR translation can run beside drawing. */
 static pthread_mutex_t pipe_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -94,6 +97,8 @@ static struct spec *find_spec(const char *name) {
     return NULL;
 }
 
+static const struct pipe_ent *find_pipeline(const char *label);
+static int read_manifest(const char *manifest);
 static int load_manifest(const char *libpath, const char *manifest) {
     int fd = open(libpath, O_RDONLY);
     struct stat st;
@@ -107,25 +112,36 @@ static int load_manifest(const char *libpath, const char *manifest) {
         return -1;
     }
     void *ctx = ralloc_context(NULL);
-    struct air_metallib lib;
+#define lib qc_lib
     const char *err = NULL;
     if (!air_metallib_parse(ctx, data, (size_t)st.st_size, &lib, &err)) {
         printf("metallib: %s\n", err ? err : "?");
         return -1;
     }
+    return read_manifest(manifest);
+}
+
+/* Adds what the file has that the tables have not. Run at the start and again when a pipeline is missing: learn.py on
+ * the Pi writes down the pipelines CoreAnimation makes as it makes them. */
+static const char *manifest_path;
+static struct timespec manifest_time;
+static int read_manifest(const char *manifest) {
+    struct stat st;
     FILE *f = fopen(manifest, "r");
     if (!f) {
         perror(manifest);
         return -1;
     }
+    manifest_path = manifest;
+    if (!fstat(fileno(f), &st)) manifest_time = st.st_mtim;
     static char line[8192];
     while (fgets(line, sizeof line, f)) {
-        char *tok[48];
+        char *tok[160]; /* a fragment shader of Darwin 27 has 60 constants */
         unsigned nt = 0;
-        for (char *p = strtok(line, " \r\n"); p && nt < 48; p = strtok(NULL, " \r\n"))
+        for (char *p = strtok(line, " \r\n"); p && nt < 160; p = strtok(NULL, " \r\n"))
             tok[nt++] = p;
         if (!nt) continue;
-        if (tok[0][0] == 'S' && nt >= 3 && nspecs < 256) {
+        if (tok[0][0] == 'S' && nt >= 3 && nspecs < 2048 && !find_spec(tok[1])) {
             struct spec *s = &specs[nspecs++];
             snprintf(s->name, sizeof s->name, "%s", tok[1]);
             snprintf(s->base, sizeof s->base, "%s", tok[2]);
@@ -146,7 +162,7 @@ static int load_manifest(const char *libpath, const char *manifest) {
                 memcpy(s->bc, fn->bitcode, s->bcsize);
                 rwa_constants_register(s->bc, s->bcsize, s->c, s->nc);
             }
-        } else if (tok[0][0] == 'P' && nt >= 5 && npipes < 256) {
+        } else if (tok[0][0] == 'P' && nt >= 5 && npipes < 2048 && !find_pipeline(tok[1])) {
             struct spec *v = find_spec(tok[2]), *fs = find_spec(tok[3]);
             if (!v || !fs || !v->bc || !fs->bc) continue;
             struct pipe_ent *pe = &pipes[npipes++];
@@ -187,6 +203,7 @@ static int load_manifest(const char *libpath, const char *manifest) {
     printf("manifest: %u specs, %u pipelines\n", nspecs, npipes);
     return 0;
 }
+#undef lib
 
 /* ---- device state ----------------------------------------------------------------------------------------------- */
 static struct rwa_device *dev;
@@ -195,9 +212,13 @@ struct tex {
     uint64_t id;
     struct rwa_texture *t;
     unsigned w, h, fmt, bpp;
-    int rt;
+    int rt, wr;     /* wr: made so that a kernel can write it */
+    unsigned real; /* the format it is kept in: V3D has no storage image of BGRA8, so those are RGBA8, and it cannot
+                    * draw into A8 (CoreAnimation's text and corner masks), so those are RGBA8 with black colour */
     uint64_t last_use;
     unsigned dx0, dy0, dx1, dy1;
+    uint64_t shown; /* the frame it was last put on the screen in, 0 never */
+    unsigned ox0, oy0, ox1, oy1; /* what changed on the screen since then: the copy macOS keeps of it lacks it */
 };
 static void dirty_full(struct tex *t) {
     t->dx0 = 0;
@@ -224,7 +245,8 @@ static void dirty_add(struct tex *t, long x, long y, long w, long h) {
     if ((unsigned)x1 > t->dx1) t->dx1 = (unsigned)x1;
     if ((unsigned)y1 > t->dy1) t->dy1 = (unsigned)y1;
 }
-static struct tex texs[1024];
+#define MAX_TEX 16384u /* a few Finder windows alone take over a thousand */
+static struct tex texs[MAX_TEX];
 static unsigned ntex;
 static uint64_t frame_no;
 static uint32_t client_caps;
@@ -232,8 +254,14 @@ static uint64_t textures_released;
 static int dirty_since_finish;
 
 static struct tex *tex_find(uint64_t id) {
+    static uint16_t at[8192]; /* where an ID was last; entries move, so it is only a hint */
+    uint16_t *hint = &at[(id ^ id >> 13 ^ id >> 26) & 8191];
+    if (*hint < ntex && texs[*hint].id == id) return &texs[*hint];
     for (unsigned i = 0; i < ntex; i++)
-        if (texs[i].id == id) return &texs[i];
+        if (texs[i].id == id) {
+            *hint = (uint16_t)i;
+            return &texs[i];
+        }
     return NULL;
 }
 
@@ -242,34 +270,51 @@ static unsigned fmt_bpp(unsigned fmt) {
     case 1:
     case 10:
         return 1;
-    case 30:
+    case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34: case 40: case 41: case 42: case 43:
         return 2;
-    case 115:
+    case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: case 260: case 552: case 553:
         return 8;
+    case 123: case 124: case 125:
+        return 16;
     default:
         return 4;
     }
 }
 
+static double now_ms(void);
+/* where a frame's time goes; written to the log while the file TRACE_FLAG is there */
+#define TRACE_FLAG "/tmp/malum-trace"
+static struct {
+    double begin, end, busy, fin, tex, draw;
+    unsigned nfin, ntex, ndraw;
+    unsigned long long bytes;
+} tr;
+
 static void finish(void) {
     char why[300] = "";
-    if (dirty_since_finish && rwa_finish(dev, why, sizeof why)) printf("finish: %s\n", why);
+    if (dirty_since_finish) {
+        const double t = now_ms();
+        if (rwa_finish(dev, why, sizeof why)) printf("finish: %s\n", why);
+        tr.fin += now_ms() - t;
+        tr.nfin++;
+    }
     dirty_since_finish = 0;
 }
 
+static void tex_bury(struct rwa_texture *t);
 static void tex_drop(struct tex *e) {
-    finish();
-    rwa_texture_destroy(e->t);
+    tex_bury(e->t);
     *e = texs[--ntex];
 }
 
-static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, int rt, char *why, size_t ws) {
-    if (ntex >= 1024) {
+static struct tex *tex_make_usage(uint64_t id, unsigned w, unsigned h, unsigned fmt, int rt, int wr, char *why, size_t ws) {
+    if (ntex >= MAX_TEX) {
         snprintf(why, ws, "texture table full");
         return NULL;
     }
+    const unsigned real = fmt == 1 ? 70 : wr && (fmt == 80 || fmt == 81) ? fmt - 10 : fmt;
     struct rwa_texture_shape sh = {
-        .pixel_format = fmt,
+        .pixel_format = real,
         .type = 2,
         .width = w,
         .height = h,
@@ -277,7 +322,7 @@ static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, i
         .array_length = 1,
         .mip_levels = 1,
         .sample_count = 1,
-        .usage = 1 | 4}; /* read + render target: a texture CoreAnimation sent may be drawn into later */
+        .usage = 1 | 4 | (wr ? 2 : 0)}; /* read + render target: a texture CoreAnimation sent may be drawn into later */
     struct rwa_texture *t = rwa_texture_create(dev, &sh, why, ws);
     if (!t) return NULL;
     struct tex *e = &texs[ntex++];
@@ -288,14 +333,20 @@ static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, i
     e->fmt = fmt;
     e->bpp = fmt_bpp(fmt);
     e->rt = rt;
+    e->wr = wr;
+    e->real = real;
+    e->dx0 = e->dy0 = e->dx1 = e->dy1 = 0;
     e->last_use = frame_no;
     return e;
+}
+static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, int rt, char *why, size_t ws) {
+    return tex_make_usage(id, w, h, fmt, rt, 0, why, ws);
 }
 
 static uint64_t tex_bytes(void) {
     uint64_t n = 0;
     for (unsigned i = 0; i < ntex; i++)
-        n += (uint64_t)texs[i].w * texs[i].h * texs[i].bpp;
+        n += (uint64_t)texs[i].w * texs[i].h * fmt_bpp(texs[i].real);
     return n;
 }
 
@@ -318,40 +369,48 @@ struct pool_buf {
     struct rwa_buffer *b;
     size_t cap, used;
 };
-static struct pool_buf pool[64];
-static unsigned npool;
-static struct rwa_buffer *oversize[64];
-static unsigned noversize;
+/* Two sets: while the GPU still reads the last frame's, the next frame is put into the other. */
+static struct pool_set {
+    struct pool_buf pool[64];
+    unsigned npool;
+    struct rwa_buffer *oversize[64];
+    unsigned noversize;
+    struct rwa_texture *dead[2048]; /* textures this frame may still use */
+    unsigned ndead;
+} pools[2], *ps = &pools[0];
 #define POOL_BUF (4u << 20)
+/* A shader may declare an argument far larger than what the application binds (128 KB for glyph masks), and a draw whose
+ * argument ends closer than that to the end of its buffer is refused. So every buffer has this much behind what is handed out. */
+#define POOL_TAIL (256u << 10)
 
 static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, size_t *off) {
     char why[300] = "";
     if (!len) return -1;
     size_t need = (len + 255) & ~(size_t)255;
     if (need > POOL_BUF) {
-        if (noversize >= 64) return -1;
-        struct rwa_buffer *b = rwa_buffer_create(dev, need, why, sizeof why);
+        if (ps->noversize >= 64) return -1;
+        struct rwa_buffer *b = rwa_buffer_create(dev, need + POOL_TAIL, why, sizeof why);
         if (!b) return -1;
         memcpy(rwa_buffer_map(b), bytes, len);
-        oversize[noversize++] = b;
+        ps->oversize[ps->noversize++] = b;
         *out = b;
         *off = 0;
         return 0;
     }
-    for (unsigned i = 0; i <= npool; i++) {
-        if (i == npool) {
-            if (npool >= 64) return -1;
-            pool[npool].b = rwa_buffer_create(dev, POOL_BUF, why, sizeof why);
-            if (!pool[npool].b) return -1;
-            pool[npool].cap = POOL_BUF;
-            pool[npool].used = 0;
-            npool++;
+    for (unsigned i = 0; i <= ps->npool; i++) {
+        if (i == ps->npool) {
+            if (ps->npool >= 64) return -1;
+            ps->pool[ps->npool].b = rwa_buffer_create(dev, POOL_BUF + POOL_TAIL, why, sizeof why);
+            if (!ps->pool[ps->npool].b) return -1;
+            ps->pool[ps->npool].cap = POOL_BUF;
+            ps->pool[ps->npool].used = 0;
+            ps->npool++;
         }
-        if (pool[i].used + need <= pool[i].cap) {
-            memcpy((uint8_t *)rwa_buffer_map(pool[i].b) + pool[i].used, bytes, len);
-            *out = pool[i].b;
-            *off = pool[i].used;
-            pool[i].used += need;
+        if (ps->pool[i].used + need <= ps->pool[i].cap) {
+            memcpy((uint8_t *)rwa_buffer_map(ps->pool[i].b) + ps->pool[i].used, bytes, len);
+            *out = ps->pool[i].b;
+            *off = ps->pool[i].used;
+            ps->pool[i].used += need;
             return 0;
         }
     }
@@ -359,11 +418,23 @@ static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, si
 }
 
 static void pool_reset(void) {
-    for (unsigned i = 0; i < npool; i++)
-        pool[i].used = 0;
-    for (unsigned i = 0; i < noversize; i++)
-        rwa_buffer_destroy(oversize[i]);
-    noversize = 0;
+    for (unsigned i = 0; i < ps->npool; i++)
+        ps->pool[i].used = 0;
+    for (unsigned i = 0; i < ps->noversize; i++)
+        rwa_buffer_destroy(ps->oversize[i]);
+    ps->noversize = 0;
+    for (unsigned i = 0; i < ps->ndead; i++) rwa_texture_destroy(ps->dead[i]);
+    ps->ndead = 0;
+}
+
+/* gone from the table at once, and destroyed when the frame it may be in is done: waiting here cut the frame in two */
+static void tex_bury(struct rwa_texture *t) {
+    if (ps->ndead == sizeof ps->dead / sizeof ps->dead[0]) {
+        finish();
+        rwa_texture_destroy(t);
+        return;
+    }
+    ps->dead[ps->ndead++] = t;
 }
 
 /* ---- draw accounting --------------------------------------------------------------------------------------------- */
@@ -385,6 +456,59 @@ static void note(const char *label, const char *why) {
         sentence_n[nsent++] = 1;
         printf("refusal: %s\n", key);
     }
+}
+
+static void swap_rb(uint8_t *p, size_t texels) {
+    for (size_t i = 0; i < texels; i++, p += 4) {
+        const uint8_t r = p[0];
+        p[0] = p[2];
+        p[2] = r;
+    }
+}
+
+/* texels in the texture's own format, to and from the one it is kept in */
+static int tex_put(struct tex *e, const unsigned o[3], const unsigned s[3], const uint8_t *src, size_t pitch, char *why,
+                   size_t ws) {
+    if (e->real == e->fmt) return rwa_texture_write(e->t, 0, 0, o, s, src, pitch, why, ws);
+    uint8_t *p = calloc((size_t)s[0] * s[1], 4);
+    if (!p) {
+        snprintf(why, ws, "out of memory");
+        return -1;
+    }
+    for (unsigned y = 0; y < s[1]; y++) {
+        uint8_t *q = p + (size_t)y * s[0] * 4;
+        if (e->fmt == 1)
+            for (unsigned x = 0; x < s[0]; x++) q[x * 4 + 3] = src[y * pitch + x];
+        else {
+            memcpy(q, src + y * pitch, (size_t)s[0] * 4);
+            swap_rb(q, s[0]);
+        }
+    }
+    int rc = rwa_texture_write(e->t, 0, 0, o, s, p, s[0] * 4, why, ws);
+    free(p);
+    return rc;
+}
+
+static int tex_get(struct tex *e, const unsigned o[3], const unsigned s[3], uint8_t *dst, size_t pitch, char *why,
+                   size_t ws) {
+    if (e->real == e->fmt) return rwa_texture_read(e->t, 0, 0, o, s, dst, pitch, why, ws);
+    uint8_t *p = malloc((size_t)s[0] * s[1] * 4);
+    if (!p) {
+        snprintf(why, ws, "out of memory");
+        return -1;
+    }
+    int rc = rwa_texture_read(e->t, 0, 0, o, s, p, s[0] * 4, why, ws);
+    for (unsigned y = 0; y < s[1] && !rc; y++) {
+        uint8_t *q = p + (size_t)y * s[0] * 4;
+        if (e->fmt == 1)
+            for (unsigned x = 0; x < s[0]; x++) dst[y * pitch + x] = q[x * 4 + 3];
+        else {
+            swap_rb(q, s[0]);
+            memcpy(dst + y * pitch, q, (size_t)s[0] * 4);
+        }
+    }
+    free(p);
+    return rc;
 }
 
 /* ---- texture swizzle baked into the texels (the library has none) --------------------------------------------------- */
@@ -426,6 +550,26 @@ static unsigned char *bake_swizzle(const unsigned char *src, unsigned fmt, unsig
 }
 
 /* ---- messages ----------------------------------------------------------------------------------------------------- */
+/* macOS draws the screen into two textures in turn, each time only what changed: that is right where both start
+ * from what is on the screen, so the one that was not shown last gets the picture of the one that was. */
+static uint64_t shown_id;
+static uint8_t *fb_map;
+static int shown_rows; /* the shared frame holds that picture */
+static int copy_texels(struct tex *s, const unsigned so[3], struct tex *d, const unsigned dof[3], const unsigned sz[3],
+                       char *why, size_t ws);
+static void catch_up(struct tex *e) {
+    struct tex *s = tex_find(shown_id);
+    if (!s || s == e || !e->shown || e->shown >= s->shown || s->w != e->w || s->h != e->h || s->fmt != e->fmt) return;
+    char why[400] = "";
+    const unsigned o[3] = {0, 0, 0}, sz[3] = {e->w, e->h, 1};
+    if (copy_texels(s, o, e, o, sz, why, sizeof why)) {
+        note("catch up", why);
+        return;
+    }
+    e->shown = s->shown;
+    dirty_since_finish = 1;
+}
+
 static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     char why[600] = "";
     struct tex *e = tex_find(m->id);
@@ -445,15 +589,17 @@ static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     e->rt = 1;
     e->last_use = frame_no;
     if (fresh || m->load != 1) dirty_full(e);
+    if (!fresh && m->load == 1) catch_up(e);
     struct rwa_texture *const col[1] = {e->t};
     float c4[1][4] = {{m->clear[0], m->clear[1], m->clear[2], m->clear[3]}};
     if (m->load == 2 || (fresh && !(m->load == 1 && m->init_len))) {
         if (m->load != 2) memset(c4, 0, sizeof c4);
+        if (e->fmt == 1) c4[0][0] = c4[0][1] = c4[0][2] = 0;
         if (rwa_clear_pass(col, 1, 1, c4, NULL, NULL, NULL, why, sizeof why)) printf("pass clear: %s\n", why);
         dirty_since_finish = 1;
     } else if (init && m->init_len >= (size_t)m->pitch * m->h) {
         unsigned o3[3] = {0, 0, 0}, s3[3] = {m->w, m->h, 1};
-        if (rwa_texture_write(e->t, 0, 0, o3, s3, init, m->pitch, why, sizeof why))
+        if (tex_put(e, o3, s3, init, m->pitch, why, sizeof why))
             printf("pass init: %s\n", why);
     }
 }
@@ -472,11 +618,10 @@ static void on_tex(const struct mg_tex *m, const uint8_t *bytes) {
         }
     }
     struct tex *e = tex_find(m->id);
-    if (e && (e->w != m->w || e->h != m->h || e->fmt != fmt || e->rt)) {
+    if (e) { /* another texture for the new contents: queued draws keep the old ones, and nobody waits */
         tex_drop(e);
         e = NULL;
     }
-    if (e) finish(); /* queued draws must not see the new contents */
     if (!e) {
         evict();
         e = tex_make(m->id, m->w, m->h, fmt, 0, why, sizeof why);
@@ -488,7 +633,7 @@ static void on_tex(const struct mg_tex *m, const uint8_t *bytes) {
     }
     e->last_use = frame_no;
     unsigned o3[3] = {0, 0, 0}, s3[3] = {m->w, m->h, 1};
-    if (rwa_texture_write(e->t, 0, 0, o3, s3, src, pitch, why, sizeof why)) note("texture write", why);
+    if (tex_put(e, o3, s3, src, pitch, why, sizeof why)) note("texture write", why);
     free(baked);
 }
 
@@ -510,6 +655,28 @@ static struct rwa_sampler *dflt_sampler(void) {
     return s;
 }
 
+/* the sampler the application bound; 0 is one it did not bind */
+static struct rwa_sampler *sampler_for(uint64_t p) {
+    static struct { uint64_t p; struct rwa_sampler *s; } cache[64];
+    static unsigned n;
+    if (!(p & 0xff)) return dflt_sampler();
+    for (unsigned i = 0; i < n; i++)
+        if (cache[i].p == p) return cache[i].s;
+    unsigned b[8];
+    for (unsigned i = 0; i < 8; i++) b[i] = (unsigned)(p >> (8 * i)) & 0xff;
+    char why[300] = "";
+    struct rwa_sampler_state ss = {.address = {b[1], b[2], b[3]}, .min_filter = b[4], .mag_filter = b[5],
+                                   .mip_filter = b[6], .max_anisotropy = 1, .normalized_coordinates = b[7],
+                                   .lod_min = 0, .lod_max = b[7] ? 1000 : 0};
+    struct rwa_sampler *s = rwa_sampler_create(dev, &ss, why, sizeof why);
+    if (!s) {
+        printf("sampler %016llx: %s\n", (unsigned long long)p, why);
+        s = dflt_sampler();
+    }
+    if (n < 64) cache[n].p = p, cache[n++].s = s;
+    return s;
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -520,6 +687,30 @@ static const struct pipe_ent *find_pipeline(const char *label) {
     for (unsigned i = 0; i < npipes; i++)
         if (!strcmp(pipes[i].label, label)) return &pipes[i];
     return NULL;
+}
+
+/* A pipeline the tables lack: CoreAnimation has only just made it, so wait a little for learn.py, once a label. */
+static const struct pipe_ent *learn_pipeline(const char *label) {
+    static uint64_t asked[4096];
+    static unsigned nasked;
+    uint64_t h = 1469598103934665603ull;
+    for (const char *c = label; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ull;
+    unsigned seen = 0;
+    for (unsigned i = 0; i < nasked && !seen; i++) seen = asked[i] == h;
+    if (!seen && nasked < 4096) asked[nasked++] = h;
+    double t0 = now_ms();
+    for (;;) {
+        struct stat st;
+        if (!stat(manifest_path, &st) && (st.st_mtim.tv_sec != manifest_time.tv_sec ||
+                                          st.st_mtim.tv_nsec != manifest_time.tv_nsec)) {
+            pipe_enter();
+            read_manifest(manifest_path);
+            pipe_leave();
+        }
+        const struct pipe_ent *pe = find_pipeline(label);
+        if (pe || seen || now_ms() - t0 > 2000) return pe;
+        usleep(20000);
+    }
 }
 
 /* The entries never move, and the worker alone writes build results before publishing PIPE_READY. */
@@ -542,6 +733,14 @@ static struct rcache *render_for(const struct pipe_ent *pipeline, unsigned fmt, 
     } else if (rc->state != PIPE_READY) {
         rc->requested = 1;
         pthread_cond_signal(&pipeline_work);
+        /* waited for: a draw left out stays missing on the screen until something else redraws there */
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 10;
+        while (rc->state != PIPE_READY && !pthread_cond_timedwait(&pipeline_done, &pipeline_lock, &until)) {}
+    }
+    if (!rc) {
+    } else if (rc->state != PIPE_READY) {
         *why = "pipeline build pending";
         rc = NULL;
     } else if (!rc->r) {
@@ -557,6 +756,12 @@ static void build_pipeline(struct rcache *rc) {
     const char *label = pe->label;
     struct rwa_render_shape shape = pe->shape;
     shape.color_format[0] = rc->fmt;
+    if (rc->fmt == 1) { /* kept as RGBA8 (struct tex): the alpha alone is drawn */
+        shape.color_format[0] = 70;
+        if (!shape.color_blend_count) shape.color_blend_count = 1;
+        shape.color_blend[0].write_mask &= shape.color_blend[0].write_mask ? 1 : 0;
+        if (!pe->shape.color_blend_count) shape.color_blend[0].write_mask = 1;
+    }
     double t0 = now_ms();
     rc->r = rwa_render_create(dev, pe->v->bc, pe->v->bcsize, pe->v->base, pe->fs->bc, pe->fs->bcsize,
                               pe->fs->base, &shape, &rc->info, rc->why, sizeof rc->why);
@@ -583,11 +788,20 @@ static struct rcache *queued_pipeline(void) {
     return warm;
 }
 
+/* This program works in every frame. Swapped out (it was, all but 11 of 210 MB), a frame took 0.5 s instead of 0.03.
+ * From here on, every page it touches stays; what only the warm-up needed is given back first. */
+static void stay_in_memory(void) {
+    malloc_trim(0);
+    if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) printf("staying in memory: %s\n", strerror(errno));
+    if (fb_map) munlock(fb_map, MG_FB_FILE);
+}
+
 static void *pipeline_worker(void *unused) {
     (void)unused;
-    unsigned warmed = 0, refused = 0;
-    double start = now_ms();
+    static unsigned warmed, refused;
+    static double start;
     pthread_mutex_lock(&pipeline_lock);
+    if (!start) start = now_ms();
     for (;;) {
         struct rcache *rc = queued_pipeline();
         if (!rc) {
@@ -597,6 +811,7 @@ static void *pipeline_worker(void *unused) {
         rc->state = PIPE_BUILDING;
         pthread_mutex_unlock(&pipeline_lock);
         build_pipeline(rc);
+        pthread_mutex_lock(&pipeline_lock);
         if (rc->warm) {
             if (rc->r)
                 warmed++;
@@ -605,11 +820,13 @@ static void *pipeline_worker(void *unused) {
                 printf("warm %s fmt %u: %s\n", rc->pipeline->label, rc->fmt, rc->why);
             }
             if (warmed + refused == nwarm)
+                stay_in_memory();
+            if (warmed + refused == nwarm)
                 printf("warmed %u pipelines (%u refused) in %.1f s\n", warmed, refused,
                        (now_ms() - start) / 1e3);
         }
-        pthread_mutex_lock(&pipeline_lock);
         rc->state = PIPE_READY;
+        pthread_cond_broadcast(&pipeline_done);
     }
     return NULL;
 }
@@ -622,7 +839,8 @@ static int start_pipeline_worker(void) {
     }
     nwarm = nrcache;
     pthread_t worker;
-    int error = pthread_create(&worker, NULL, pipeline_worker, NULL);
+    int error = 0;
+    for (int i = 0; i < 3 && !error; i++) error = pthread_create(&worker, NULL, pipeline_worker, NULL);
     if (error) {
         fprintf(stderr, "pipeline worker: %s\n", strerror(error));
         return -1;
@@ -695,6 +913,7 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
     memset(streams, 0, sizeof streams);
     unsigned nvb = 0, nfb = 0;
     const uint8_t *p = data;
+    const void *fdata[16] = {0};
     for (unsigned i = 0; i < 16; i++) {
         if (m->vb_len[i]) {
             struct rwa_buffer *b;
@@ -725,11 +944,28 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
                 note(m->label, "upload pool exhausted");
                 return;
             }
+            fdata[i] = p;
             fbufs[i] = b;
             ftab[i].buffer = b;
             ftab[i].offset = off;
             nfb = i + 1;
             p += m->fb_len[i];
+        }
+    }
+    /* a buffer the shader declares and the application left unbound: Metal draws all the same, so it reads zeros */
+    static const uint8_t zeros[4096];
+    for (unsigned i = 0; i < 16; i++) {
+        struct rwa_buffer *b;
+        size_t off;
+        if (i < rc->info.vertex_buffers && !vbufs[i] && !is_stream[i] && !pool_alloc(zeros, sizeof zeros, &b, &off)) {
+            vbufs[i] = vtab[i].buffer = b;
+            vtab[i].offset = off;
+            if (i + 1 > nvb) nvb = i + 1;
+        }
+        if (i < rc->info.fragment_buffers && !fbufs[i] && !pool_alloc(zeros, sizeof zeros, &b, &off)) {
+            fbufs[i] = ftab[i].buffer = b;
+            ftab[i].offset = off;
+            if (i + 1 > nfb) nfb = i + 1;
         }
     }
     struct rwa_buffer *ib = NULL;
@@ -770,7 +1006,7 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
     struct rwa_sampler *fsmp[16] = {0};
     unsigned ns = rc->info.fragment_samplers > 16 ? 16 : rc->info.fragment_samplers;
     for (unsigned i = 0; i < ns; i++)
-        fsmp[i] = dflt_sampler();
+        fsmp[i] = sampler_for(m->fs_samp[i]);
 
     struct rwa_texture *const col[1] = {rt->t};
     struct rwa_draw d;
@@ -810,6 +1046,7 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
                m->has_vp, m->vp[0], m->vp[1], m->vp[2], m->vp[3], nft);
     }
     double td = now_ms();
+    rwa_render_inline(rc->r, fdata, m->fb_len);
     if (rwa_render_draw(rc->r, &d, why, sizeof why)) {
         n_refused++;
         note(m->label, why);
@@ -836,13 +1073,14 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
         return;
     }
     const struct pipe_ent *pe = find_pipeline(m->label);
+    if (!pe) pe = learn_pipeline(m->label);
     if (!pe) {
         n_refused++;
         note(m->label, "no pipeline in the manifest");
         return;
     }
     const char *why;
-    struct rcache *rc = render_for(pe, rt->fmt, &why);
+    struct rcache *rc = render_for(pe, rt->fmt == 1 ? 1 : rt->real, &why);
     if (!rc) {
         n_refused++;
         note(m->label, why);
@@ -853,7 +1091,166 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
     pipe_leave();
 }
 
-static uint8_t *fb_map;
+/* a copy between two of the table's textures, which may keep the same pixels in a different order */
+static int copy_texels(struct tex *s, const unsigned so[3], struct tex *d, const unsigned dof[3], const unsigned sz[3],
+                       char *why, size_t ws) {
+    if (s->real == d->real && (s->fmt == 1) == (d->fmt == 1)) return rwa_texture_copy(s->t, 0, 0, so, sz, d->t, 0, 0, dof, why, ws);
+    if (s->fmt != d->fmt) {
+        snprintf(why, ws, "copy from format %u to %u", s->fmt, d->fmt);
+        return -1;
+    }
+    finish();
+    uint8_t *p = malloc((size_t)sz[0] * sz[1] * 4);
+    int rc = !p || tex_get(s, so, sz, p, sz[0] * 4, why, ws) || tex_put(d, dof, sz, p, sz[0] * 4, why, ws);
+    free(p);
+    return rc;
+}
+
+/* ---- compute kernels --------------------------------------------------------------------------------------------- */
+static struct air_metallib qc_lib;
+struct kern {
+    char name[96];
+    struct rwa_compute *c;
+    struct rwa_compute_info info;
+    struct rwa_texture_decl td[16];
+    unsigned ntd, writes;
+    uint64_t runs, key; /* key: group size and written formats it is compiled for, 0 before its first run */
+};
+static struct kern kerns[256];
+static unsigned nkern;
+
+/* one a (name, key): V3D compiles the group size and the written formats in, and a kernel used with two of
+ * either in a frame would be compiled again at every dispatch */
+static struct kern *kernel_for(const char *name, uint64_t key) {
+    for (unsigned i = 0; i < nkern; i++)
+        if (!strcmp(kerns[i].name, name) && (!key || !kerns[i].key || kerns[i].key == key)) {
+            if (key) kerns[i].key = key;
+            return &kerns[i];
+        }
+    if (nkern == 256) return NULL;
+    struct kern *k = &kerns[nkern++];
+    memset(k, 0, sizeof *k);
+    k->key = key;
+    snprintf(k->name, sizeof k->name, "%s", name);
+    const void *bc = NULL;
+    size_t size = 0;
+    const char *entry = name;
+    struct spec *s = find_spec(name);
+    if (s) {
+        bc = s->bc;
+        size = s->bcsize;
+        entry = s->base;
+    }
+    for (unsigned i = 0; !bc && i < qc_lib.num_functions; i++)
+        if (qc_lib.functions[i].name && !strcmp(qc_lib.functions[i].name, name)) {
+            bc = qc_lib.functions[i].bitcode;
+            size = qc_lib.functions[i].bitcode_size;
+        }
+    char why[600] = "not in QuartzCore's library";
+    double t0 = now_ms();
+    if (bc && !rwa_module_textures(dev, bc, size, entry, k->td, 16, &k->ntd, why, sizeof why))
+        k->c = rwa_compute_create(dev, bc, size, entry, &k->info, why, sizeof why);
+    for (unsigned i = 0; i < k->ntd; i++)
+        if (k->td[i].index < 16 && (k->td[i].usage & 2)) k->writes |= 1u << k->td[i].index;
+    printf("kernel %s: %s, writes %#x, %.0f ms\n", name, k->c ? "ready" : why, k->writes, now_ms() - t0);
+    return k;
+}
+
+static void on_compute(const struct mg_compute *m, const uint8_t *data) {
+    char why[600] = "";
+    struct kern *k = kernel_for(m->name, 0);
+    if (!k || !k->c) return;
+    uint64_t key = 1469598103934665603ull;
+    for (unsigned i = 0; i < 3; i++) key = (key ^ m->tg[i]) * 1099511628211ull;
+    for (unsigned i = 0; i < 16; i++)
+        if (m->tex_w[i] && (k->writes >> i & 1)) key = (key ^ (m->tex_fmt[i] << 5 | i)) * 1099511628211ull;
+    k = kernel_for(m->name, key | 1);
+    if (!k || !k->c) return;
+    struct rwa_buffer *buf[16] = {0};
+    struct rwa_buffer_bind tab[16];
+    memset(tab, 0, sizeof tab);
+    unsigned nb = 0, nt = 0;
+    for (unsigned i = 0; i < 16; i++) {
+        if (!m->buf_len[i]) continue;
+        size_t off;
+        if (pool_alloc(data, m->buf_len[i], &buf[i], &off)) {
+            note(m->name, "upload pool exhausted");
+            return;
+        }
+        tab[i].buffer = buf[i];
+        tab[i].offset = off;
+        nb = i + 1;
+        data += m->buf_len[i];
+    }
+    /* textures are made first: the table moves when one is dropped */
+    for (unsigned i = 0; i < 16; i++) {
+        if (!m->tex_w[i] || !(k->writes >> i & 1)) continue;
+        struct tex *e = tex_find(m->tex_id[i]);
+        if (e && e->wr && e->w == m->tex_w[i] && e->h == m->tex_h[i] && e->fmt == m->tex_fmt[i]) continue;
+        struct tex *n = tex_make_usage(~m->tex_id[i], m->tex_w[i], m->tex_h[i], m->tex_fmt[i], 1, 1, why, sizeof why);
+        if (!n) {
+            note(m->name, why);
+            return;
+        }
+        e = tex_find(m->tex_id[i]);
+        if (e) {
+            const unsigned o[3] = {0, 0, 0}, s[3] = {e->w, e->h, 1};
+            if (e->w == n->w && e->h == n->h && e->fmt == n->fmt)
+                copy_texels(e, o, n, o, s, why, sizeof why);
+            dirty_since_finish = 1;
+            tex_drop(e);
+            n = tex_find(~m->tex_id[i]);
+        }
+        n->id = m->tex_id[i];
+    }
+    struct rwa_texture *tx[16] = {0};
+    for (unsigned i = 0; i < 16; i++) {
+        struct tex *e = m->tex_w[i] ? tex_find(m->tex_id[i]) : NULL;
+        if (!e) continue;
+        tx[i] = e->t;
+        e->last_use = frame_no;
+        nt = i + 1;
+        if (k->writes >> i & 1) {
+            e->rt = 1;
+            dirty_full(e);
+        }
+    }
+    for (unsigned j = 0; j < k->ntd; j++) {
+        unsigned ix = k->td[j].index;
+        if (ix < 16 && !tx[ix] && !(k->writes >> ix & 1)) {
+            tx[ix] = dummy_tex(k->td[j].type_known ? k->td[j].type : 2, k->td[j].element);
+            if (ix + 1 > nt) nt = ix + 1;
+        }
+    }
+    struct rwa_sampler *sm[16];
+    unsigned ns = k->info.samplers > 16 ? 16 : k->info.samplers;
+    for (unsigned i = 0; i < ns; i++) sm[i] = sampler_for(m->samp[i]);
+    struct rwa_bindings b = {.buffers = buf, .buffer_count = nb, .textures = tx, .texture_count = nt,
+                             .samplers = sm, .sampler_count = ns};
+    if (m->tgmem) rwa_threadgroup_memory(k->c, m->tgmem);
+    rwa_grid_threads(k->c, m->threads[0] ? m->threads : NULL);
+    if (rwa_dispatch_buffers(k->c, &b, tab, nb, m->grid, m->tg, why, sizeof why)) {
+        note(m->name, why);
+        return;
+    }
+    k->runs++;
+    dirty_since_finish = 1;
+}
+
+static void on_copy(const struct mg_copy *m) {
+    char why[400] = "";
+    struct tex *s = tex_find(m->src), *d = tex_find(m->dst);
+    if (!s || !d) return;
+    s->last_use = d->last_use = frame_no;
+    const unsigned so[3] = {m->sx, m->sy, 0}, dof[3] = {m->dx, m->dy, 0}, sz[3] = {m->w, m->h, 1};
+    if (copy_texels(s, so, d, dof, sz, why, sizeof why))
+        note("copy", why);
+    d->rt = 1;
+    dirty_add(d, m->dx, m->dy, m->w, m->h);
+    dirty_since_finish = 1;
+}
+
+
 static unsigned char *rb_buf;
 static size_t rb_cap;
 
@@ -869,33 +1266,355 @@ static float half_to_f(uint16_t h) {
     return u.f;
 }
 
-static void on_present(const struct mg_present *m, struct mg_reply *rep) {
-    char why[300] = "";
-    memset(rep, 0, sizeof *rep);
+static void box_add(unsigned *x0, unsigned *y0, unsigned *x1, unsigned *y1, unsigned a, unsigned b, unsigned c, unsigned d) {
+    if (*x1 <= *x0) {
+        *x0 = a, *y0 = b, *x1 = c, *y1 = d;
+        return;
+    }
+    if (a < *x0) *x0 = a;
+    if (b < *y0) *y0 = b;
+    if (c > *x1) *x1 = c;
+    if (d > *y1) *y1 = d;
+}
+
+/* tells the HDMI program what of the shared frame is new */
+static void show(const struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h) {
+    struct mg_shown *s = (struct mg_shown *)(fb_map + MG_FB_SIZE);
+    const int ok = e->fmt == 80 || e->fmt == 81;
+    if (s->magic == MG_SHOWN_MAGIC && s->live == (uint32_t)ok && !w && s->w == e->w && s->h == e->h) return;
+    s->pid = (uint32_t)getpid();
+    s->w = e->w, s->h = e->h, s->fmt = e->fmt;
+    const uint32_t n = s->seq + 1;
+    s->r[n % MG_SHOWN_RECTS].x = x, s->r[n % MG_SHOWN_RECTS].y = y;
+    s->r[n % MG_SHOWN_RECTS].w = w, s->r[n % MG_SHOWN_RECTS].h = h;
+    s->r[n % MG_SHOWN_RECTS].seq = n;
+    s->live = (uint32_t)ok;
+    s->magic = MG_SHOWN_MAGIC;
+    __atomic_store_n(&s->seq, n, __ATOMIC_RELEASE);
+}
+
+static struct mg_shown *shown(void) { return (struct mg_shown *)(fb_map + MG_FB_SIZE); }
+
+static uint32_t seconds(void) { return (uint32_t)(now_ms() / 1e3) + 1; }
+
+/* somebody reads the pixels in the file: the web panel, or an HDMI program that cannot use the shared buffers */
+static int pixels_wanted(void) {
+    static int always = -1;
+    if (always < 0) always = getenv("MALUM_SYNC") != NULL;
+    return always || seconds() - __atomic_load_n(&shown()->want, __ATOMIC_ACQUIRE) <= MG_WANT_SECONDS;
+}
+
+/* ... and it is time for them: reading them takes as long as two frames, so the web panel gets some of the frames only */
+#define PIXELS_EVERY_MS 150.0
+static double pixels_at;
+static int pixels_due(void) {
+    return pixels_wanted() && (getenv("MALUM_SYNC") || now_ms() - pixels_at >= PIXELS_EVERY_MS);
+}
+
+/* ---- the frame for the screen: copied on the GPU into one of three buffers the HDMI program draws from ---- */
+/* A frame handed to the GPU and not waited for here: a thread waits and then shows it, and meanwhile the next
+ * frame's commands are taken in. One at most; what needs the GPU idle or the frame shown calls settle() first. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int busy, on;
+    void *fence;
+    struct tex e;
+    unsigned out;
+    double t0;
+} fly = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+static double fly_ms;
+static unsigned fly_n;
+
+static void settle(void) { /* called with the pipe entered */
+    pthread_mutex_lock(&fly.lock);
+    if (fly.busy) {
+        pthread_mutex_unlock(&fly.lock);
+        const double t = now_ms();
+        pipe_leave();
+        pthread_mutex_lock(&fly.lock);
+        while (fly.busy) pthread_cond_wait(&fly.cond, &fly.lock);
+        pthread_mutex_unlock(&fly.lock);
+        pipe_enter();
+        tr.fin += now_ms() - t;
+        tr.nfin++;
+        return;
+    }
+    pthread_mutex_unlock(&fly.lock);
+}
+
+static struct tex out_tex[MG_GPU_BUFS];
+static unsigned out_n, out_now, out_seq, out_gen;
+static int out_fd[MG_GPU_BUFS], out_bad;
+static unsigned out_stride;
+static uint64_t out_mod;
+
+static void out_drop(void) {
+    settle();
     finish();
+    for (unsigned i = 0; i < out_n; i++) {
+        rwa_texture_destroy(out_tex[i].t);
+        close(out_fd[i]);
+    }
+    out_n = 0;
+}
+
+static int out_make(const struct tex *e) {
+    char why[400] = "";
+    if (out_n == MG_GPU_BUFS && out_tex[0].w == e->w && out_tex[0].h == e->h) return 1;
+    if (out_bad) return 0;
+    out_drop();
+    const unsigned w = e->w, h = e->h; /* e is an entry of the table tex_make adds to */
+    while (out_n < MG_GPU_BUFS) {
+        if (!tex_make(~0ull - 16 - out_n, w, h, 80, 1, why, sizeof why)) break;
+        struct tex n = texs[--ntex];
+        int fd = rwa_texture_export(n.t, &out_stride, &out_mod);
+        if (fd < 0) {
+            snprintf(why, sizeof why, "not shareable");
+            rwa_texture_destroy(n.t);
+            break;
+        }
+        out_tex[out_n] = n;
+        out_fd[out_n++] = fd;
+    }
+    if (out_n < MG_GPU_BUFS) {
+        printf("shared screen buffers: %s; the pixels go through memory\n", why);
+        out_drop();
+        out_bad = 1;
+        return 0;
+    }
+    out_gen++;
+    printf("shared screen buffers: %ux%u, stride %u, modifier %#llx\n", w, h, out_stride, (unsigned long long)out_mod);
+    return 1;
+}
+
+/* queued before the frame's one wait */
+static int out_copy(struct tex *e) {
+    char why[400] = "";
+    if ((e->fmt != 80 && e->fmt != 81) || !out_make(e)) return 0;
+    const unsigned o[3] = {0, 0, 0}, sz[3] = {e->w, e->h, 1};
+    const unsigned i = (out_now + 1) % MG_GPU_BUFS;
+    if (copy_texels(e, o, &out_tex[i], o, sz, why, sizeof why)) {
+        note("screen copy", why);
+        return 0;
+    }
+    dirty_since_finish = 1;
+    out_now = i;
+    return 1;
+}
+
+static void out_show(const struct tex *e, unsigned which, int ok) {
+    struct mg_shown *s = shown();
+    if (!ok) {
+        s->gpu_gen = 0;
+        return;
+    }
+    s->pid = (uint32_t)getpid();
+    s->w = e->w, s->h = e->h, s->fmt = e->fmt;
+    for (unsigned i = 0; i < MG_GPU_BUFS; i++) s->gpu_fd[i] = out_fd[i];
+    s->gpu_stride = out_stride;
+    s->gpu_mod = out_mod;
+    s->gpu_gen = out_gen;
+    s->live = 1;
+    s->magic = MG_SHOWN_MAGIC;
+    __atomic_store_n(&s->gpu_now, which, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->gpu_seq, ++out_seq, __ATOMIC_RELEASE);
+}
+
+/* The picture's pixels into MG_FB, raw texels in the target's own format. Only what differs from what is there is
+ * written, in 64-pixel steps; c gets that rectangle (x0, y0, x1, y1). 0, or the reply's status. */
+static int pixels(struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h, int same, unsigned c[4], double *t2) {
+    char why[300] = "";
+    c[0] = c[1] = c[2] = c[3] = 0;
+    if ((size_t)(x + w) * e->bpp > MG_FB_STRIDE || y + h > MG_FB_ROWS) return 4;
+    size_t need = (size_t)w * h * e->bpp;
+    if (need > rb_cap) {
+        free(rb_buf);
+        rb_buf = malloc(need);
+        rb_cap = rb_buf ? need : 0;
+    }
+    if (!rb_buf) return 5;
+    unsigned o3[3] = {x, y, 0}, s3[3] = {w, h, 1};
+    if (tex_get(e, o3, s3, rb_buf, w * e->bpp, why, sizeof why)) {
+        printf("present read: %s\n", why);
+        return 6;
+    }
+    *t2 = now_ms();
+    unsigned cx0 = ~0u, cy0 = 0, cx1 = 0, cy1 = 0;
+    for (unsigned r = 0; r < h; r++) {
+        uint8_t *to = fb_map + (size_t)(y + r) * MG_FB_STRIDE + (size_t)x * e->bpp;
+        const uint8_t *from = rb_buf + (size_t)r * w * e->bpp;
+        const size_t n = (size_t)w * e->bpp, step = 64u * e->bpp;
+        size_t a = 0, b = n;
+        if (same) {
+            while (a < n && !memcmp(to + a, from + a, n - a < step ? n - a : step)) a += step;
+            if (a >= n) continue;
+            while (b > a + step && !memcmp(to + (b - 1) / step * step, from + (b - 1) / step * step, b - (b - 1) / step * step))
+                b = (b - 1) / step * step;
+        }
+        memcpy(to + a, from + a, b - a);
+        if (cx0 == ~0u) cy0 = y + r;
+        cy1 = y + r + 1;
+        if (x + a / e->bpp < cx0) cx0 = x + (unsigned)(a / e->bpp);
+        if (x + b / e->bpp > cx1) cx1 = x + (unsigned)(b / e->bpp);
+    }
+    if (cx0 == ~0u) cx0 = 0;
+    show(e, cx0, cy0, cx1 - cx0, cy1 - cy0);
+    __atomic_store_n(&shown()->behind, 0, __ATOMIC_RELEASE);
+    pixels_at = now_ms();
+    c[0] = cx0, c[1] = cy0, c[2] = cx1, c[3] = cy1;
+    return 0;
+}
+
+/* nothing new is drawn, and somebody has begun to look at the pixels */
+static void pixels_idle(void) {
+    unsigned c[4];
+    double t;
+    if (!fb_map || !shown()->behind || !out_n || !pixels_due()) return;
+    settle();
+    pixels(&out_tex[out_now], 0, 0, out_tex[out_now].w, out_tex[out_now].h, 0, c, &t);
+}
+
+/* The web panel's quick mode: the frame made small by the GPU, so that a quarter of the pixels is read. */
+#define SMALL_EVERY_MS 33.0
+static int small_wanted(void) {
+    return fb_map && out_n && shown()->gpu_gen && seconds() - __atomic_load_n(&shown()->want_small, __ATOMIC_ACQUIRE) <= MG_WANT_SECONDS;
+}
+
+static struct tex small_tex;
+static double small_at;
+static int small_bad;
+
+/* asks the GPU for the small copy of out_tex[which]; 1 when that is under way */
+static int small_ask(unsigned which) {
+    if (small_bad || !small_wanted() || now_ms() - small_at < SMALL_EVERY_MS) return 0;
+    char why[300] = "";
+    const struct tex *e = &out_tex[which];
+    const unsigned w = e->w < MG_SMALL_W ? e->w : MG_SMALL_W;
+    unsigned h = (unsigned)((unsigned long long)e->h * w / e->w);
+    if (h > MG_SMALL_W) h = MG_SMALL_W;
+    if (!h) return 0;
+    if (!small_tex.t || small_tex.w != w || small_tex.h != h) {
+        if (small_tex.t) rwa_texture_destroy(small_tex.t);
+        memset(&small_tex, 0, sizeof small_tex);
+        if (!tex_make(~0ull - 32, w, h, 80, 1, why, sizeof why)) {
+            printf("small picture: %s\n", why);
+            small_bad = 1;
+            return 0;
+        }
+        small_tex = texs[--ntex];
+    }
+    rwa_texture_scale(e->t, small_tex.t);
+    dirty_since_finish = 1;
+    small_at = now_ms();
+    return 1;
+}
+
+/* the GPU has made it (frame number seq): to where the web panel reads */
+static void small_give(unsigned seq) {
+    char why[300] = "";
+    struct mg_shown *s = shown();
+    const unsigned o[3] = {0, 0, 0}, sz[3] = {small_tex.w, small_tex.h, 1}, to = !s->small_now;
+    if (tex_get(&small_tex, o, sz, fb_map + MG_FB_SIZE + 4096 + to * MG_SMALL_BYTES, small_tex.w * 4, why, sizeof why)) {
+        note("small picture", why);
+        return;
+    }
+    s->small_w = small_tex.w, s->small_h = small_tex.h;
+    s->small_now = to;
+    __atomic_store_n(&s->small_seq, seq, __ATOMIC_RELEASE);
+}
+
+static void small(void) {
+    if (!small_wanted()) return;
+    settle();
+    if (shown()->small_seq == out_seq || !small_ask(out_now)) return;
+    finish();
+    small_give(out_seq);
+}
+
+static void *fly_worker(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&fly.lock);
+    for (;;) {
+        while (!fly.busy) pthread_cond_wait(&fly.cond, &fly.lock);
+        pthread_mutex_unlock(&fly.lock);
+        if (rwa_submit_wait(dev, fly.fence)) printf("a frame was not finished within two seconds\n");
+        out_show(&fly.e, fly.out, 1);
+        __atomic_store_n(&shown()->behind, 1, __ATOMIC_RELEASE);
+        const double t = now_ms() - fly.t0;
+        if (fly.on) {
+            pipe_enter();
+            small_give(out_seq);
+            pipe_leave();
+        }
+        fly_ms += t;
+        if (++fly_n == 300) {
+            printf("frames under way: %.1f ms each from present to screen\n", fly_ms / fly_n);
+            fly_ms = 0, fly_n = 0;
+        }
+        pthread_mutex_lock(&fly.lock);
+        fly.busy = 0;
+        pthread_cond_broadcast(&fly.cond);
+    }
+    return NULL;
+}
+
+/* Hands the frame over; its copy for the screen is queued. The frame before it is on the screen by then. */
+static void fly_away(const struct tex *e, double t0) {
+    const int sm = small_ask(out_now);
+    static int started;
+    if (!started) {
+        pthread_t t;
+        started = !pthread_create(&t, NULL, fly_worker, NULL) ? 1 : -1;
+    }
+    if (started < 0) {
+        finish();
+        out_show(e, out_now, 1);
+        if (sm) small_give(out_seq);
+        return;
+    }
+    void *fence = rwa_submit(dev);
+    pthread_mutex_lock(&fly.lock);
+    fly.fence = fence;
+    fly.e = *e;
+    fly.out = out_now;
+    fly.on = sm;
+    fly.t0 = t0;
+    fly.busy = 1;
+    pthread_cond_broadcast(&fly.cond);
+    pthread_mutex_unlock(&fly.lock);
+}
+
+static void on_present(const struct mg_present *m, struct mg_reply *rep) {
+    memset(rep, 0, sizeof *rep);
+    const double t0 = now_ms();
+    struct tex *e = tex_find(m->id);
+    const int whole = m->dw && m->dh;
+    const int fresh = e && (whole || (e->dx1 > e->dx0 && e->dy1 > e->dy0));
+    settle(); /* the frame before this one is done: its buffers are free, and there is a place for this one */
+    e = tex_find(m->id);
+    const int on_gpu = fresh && out_copy(e);
+    const int away = on_gpu && !pixels_due();
+    if (!away) finish();
+    const double t1 = now_ms();
+    e = tex_find(m->id);
     rep->draws = n_draws;
     rep->drawn = n_ok;
     rep->refused = n_refused;
     n_draws = n_ok = n_refused = 0;
-    struct tex *e = tex_find(m->id);
     frame_no++;
     if (!e) {
         rep->status = 1;
         return;
     }
     e->last_use = frame_no;
-    unsigned x = m->x, y = m->y, w = m->dw, h = m->dh;
-    if (!w || !h) {
-        if (e->dx1 <= e->dx0 || e->dy1 <= e->dy0) {
-            pool_reset();
-            evict();
-            return;
-        } /* nothing changed: status 0, no pixels */
-        x = e->dx0;
-        y = e->dy0;
-        w = e->dx1 - e->dx0;
-        h = e->dy1 - e->dy0;
-    }
+    if (!fresh) {
+        if (!dirty_since_finish) pool_reset();
+        evict();
+        return;
+    } /* nothing changed: status 0, no pixels */
+    unsigned x = whole ? m->x : e->dx0, y = whole ? m->y : e->dy0;
+    unsigned w = whole ? m->dw : e->dx1 - e->dx0, h = whole ? m->dh : e->dy1 - e->dy0;
     e->dx0 = e->dy0 = e->dx1 = e->dy1 = 0;
     if (x >= e->w || y >= e->h) {
         rep->status = 3;
@@ -903,52 +1622,68 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     }
     if (x + w > e->w) w = e->w - x;
     if (y + h > e->h) h = e->h - y;
-    if ((size_t)(x + w) * e->bpp > MG_FB_STRIDE || y + h > MG_FB_ROWS) {
-        rep->status = 4;
-        return;
+    if (!away) out_show(e, out_now, on_gpu);
+    double t2 = t1;
+    if (away) {
+        fly_away(e, t0);
+        shown_rows = 0;
+        x = y = w = h = 0;
+    } else {
+        struct tex *last = tex_find(shown_id);
+        const int same = shown_rows && last && last->w == e->w && last->h == e->h && last->fmt == e->fmt;
+        unsigned c[4];
+        if (!same) x = y = 0, w = e->w, h = e->h;
+        if ((rep->status = (uint32_t)pixels(e, x, y, w, h, same, c, &t2))) return;
+        if (c[2] > c[0])
+            for (unsigned i = 0; i < ntex; i++)
+                if (texs[i].shown && &texs[i] != e) box_add(&texs[i].ox0, &texs[i].oy0, &texs[i].ox1, &texs[i].oy1, c[0], c[1], c[2], c[3]);
+        if (same && e->shown) {
+            if (c[2] > c[0]) box_add(&e->ox0, &e->oy0, &e->ox1, &e->oy1, c[0], c[1], c[2], c[3]);
+            x = e->ox0, y = e->oy0, w = e->ox1 - e->ox0, h = e->oy1 - e->oy0;
+        } else {
+            x = y = 0, w = e->w, h = e->h;
+        }
+        shown_rows = 1;
     }
-    size_t need = (size_t)w * h * e->bpp;
-    if (need > rb_cap) {
-        free(rb_buf);
-        rb_buf = malloc(need);
-        rb_cap = rb_buf ? need : 0;
+    static double sf, sr, sc, first;
+    static unsigned sn;
+    if (!sn) first = t0;
+    sf += t1 - t0, sr += t2 - t1, sc += now_ms() - t2;
+    if (++sn == (getenv("MALUM_TIMES") ? 20 : 300)) {
+        printf("per frame: GPU %.1f ms, read %.1f ms, compare %.1f ms; %.1f frames/s\n", sf / sn, sr / sn, sc / sn,
+               (sn - 1) * 1e3 / (t0 - first + 1e-3));
+        sf = sr = sc = 0, sn = 0;
     }
-    if (!rb_buf) {
-        rep->status = 5;
-        return;
-    }
-    unsigned o3[3] = {x, y, 0}, s3[3] = {w, h, 1};
-    if (rwa_texture_read(e->t, 0, 0, o3, s3, rb_buf, w * e->bpp, why, sizeof why)) {
-        printf("present read: %s\n", why);
-        rep->status = 6;
-        return;
-    }
-    /* raw texels in the target's own format, at the target's position: the plug-in writes them back into the drawable,
-     * which the display (IOMFB) composes from */
-    for (unsigned r = 0; r < h; r++)
-        memcpy(fb_map + (size_t)(y + r) * MG_FB_STRIDE + (size_t)x * e->bpp, rb_buf + (size_t)r * w * e->bpp,
-               (size_t)w * e->bpp);
+    e->ox0 = e->oy0 = e->ox1 = e->oy1 = 0;
+    e->shown = frame_no;
+    shown_id = m->id;
     rep->x = x;
     rep->y = y;
     rep->w = w;
     rep->h = h;
-    if ((rep->drawn && !logged_drawn) || (frame_no % 30) == 1)
+    if ((rep->drawn && !logged_drawn) || (frame_no % 30) == 1 || rep->refused)
         printf("present #%llu: %ux%u rect %u,%u %ux%u; draws %u ok %u refused %u; %u textures %lluMB, %llu "
                "released\n",
                (unsigned long long)frame_no, e->w, e->h, x, y, w, h, rep->draws, rep->drawn, rep->refused,
                ntex, (unsigned long long)(tex_bytes() >> 20), (unsigned long long)textures_released);
     if (rep->drawn) logged_drawn = 1;
+    if (away) ps = ps == &pools[0] ? &pools[1] : &pools[0]; /* this one's frame was waited for by settle() above */
     pool_reset();
     evict();
+    if (!away) small();
 }
 
 static void reset_state(void) {
+    settle();
     finish();
     while (ntex) {
         rwa_texture_destroy(texs[--ntex].t);
     }
     pool_reset();
     textures_released = 0;
+    shown_id = 0;
+    shown_rows = 0;
+    if (fb_map) ((struct mg_shown *)(fb_map + MG_FB_SIZE))->live = 0, shown()->gpu_gen = 0;
     n_draws = n_ok = n_refused = 0;
     logged_drawn = 0;
     printf("client connected: state reset\n");
@@ -986,7 +1721,7 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
         if (h->len != 0 && h->len != sizeof client_caps) return -1;
         client_caps = 0;
         if (h->len) memcpy(&client_caps, buf, sizeof client_caps);
-        client_caps &= MG_CAP_TEX_RELEASE;
+        client_caps &= MG_CAP_TEX_RELEASE | MG_CAP_COMPUTE;
         printf("client hello (texture release %s)\n", client_caps ? "enabled" : "disabled");
         memset(rep, 0, sizeof *rep);
         rep->draws = client_caps;
@@ -1023,6 +1758,27 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
             on_draw(draw, buf + sizeof *draw);
         }
         break;
+    case MG_COMPUTE_INFO: {
+        if (h->len != 96 || !memchr(buf, 0, 96)) return -1;
+        struct kern *k = kernel_for((const char *)buf, 0);
+        memset(rep, 0, sizeof *rep);
+        rep->status = !(k && k->c);
+        rep->draws = k ? k->writes : 0;
+        reply = 1;
+        break;
+    }
+    case MG_COMPUTE:
+        if (h->len >= sizeof(struct mg_compute)) {
+            const struct mg_compute *m = (const struct mg_compute *)buf;
+            size_t need = sizeof *m;
+            for (unsigned i = 0; i < 16; i++) need += m->buf_len[i];
+            if (need > h->len || !memchr(m->name, 0, sizeof m->name)) return -1;
+            on_compute(m, buf + sizeof *m);
+        }
+        break;
+    case MG_COPY:
+        if (h->len == sizeof(struct mg_copy)) on_copy((const struct mg_copy *)buf);
+        break;
     case MG_PRESENT:
         if (h->len >= sizeof(struct mg_present)) {
             on_present((struct mg_present *)buf, rep);
@@ -1033,6 +1789,29 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
         break;
     }
     return reply;
+}
+
+/* MALUM_RECORD=FILE: what macOS sends, kept for replaying it later (at most 1.5 GB) */
+static void record(const struct mg_hdr *h, const uint8_t *body) {
+    static FILE *f;
+    static uint64_t size;
+    static int off;
+    if (off) return;
+    if (!f) {
+        const char *path = getenv("MALUM_RECORD");
+        if (!path || !*path || !(f = fopen(path, "wb"))) {
+            off = 1;
+            return;
+        }
+    }
+    if ((size += sizeof *h + h->len) > 1500000000ull) {
+        fclose(f);
+        off = 1;
+        return;
+    }
+    fwrite(h, sizeof *h, 1, f);
+    fwrite(body, 1, h->len, f);
+    if (h->type == MG_PRESENT) fflush(f);
 }
 
 /* Keep MG_REQ open for nonblocking client opens until the first request has bytes.
@@ -1050,6 +1829,13 @@ static int serve(int rfd, int fd, int keeper) {
     int reset_pending = 0;
     for (;;) {
         struct mg_hdr h;
+        struct pollfd more = {.fd = rfd, .events = POLLIN};
+        while (fb_map && (shown()->behind || small_wanted()) && !reset_pending && poll(&more, 1, small_wanted() ? 12 : 50) == 0) {
+            pipe_enter();
+            pixels_idle();
+            small();
+            pipe_leave();
+        }
         if (read_full(rfd, &h, sizeof h)) return 0;
         if (h.magic != MG_MAGIC || h.len > (96u << 20)) {
             printf("bad request header (magic %08x len %u)\n", h.magic, h.len);
@@ -1062,6 +1848,7 @@ static int serve(int rfd, int fd, int keeper) {
             if (!buf) return 1;
         }
         if (h.len && read_full(rfd, buf, h.len)) return 0;
+        record(&h, buf);
         struct mg_reply rep;
         int reply;
         if (h.type == MG_HELLO) {
@@ -1076,7 +1863,40 @@ static int serve(int rfd, int fd, int keeper) {
                 reset_pending = 0;
             }
             if (h.type != MG_DRAW) pipe_enter();
+            /* WindowServer is let go at once and the frame finished after that: it answers every program's
+             * questions on the thread that would wait here. MALUM_SYNC=1: as before, for the replay tests. */
+            static int in_step = -1;
+            if (in_step < 0) in_step = getenv("MALUM_SYNC") != NULL;
+            int early = 0;
+            if (h.type == MG_PRESENT && !in_step && h.len >= sizeof(struct mg_present) &&
+                tex_find(((struct mg_present *)buf)->id)) {
+                memset(&rep, 0, sizeof rep);
+                rep.draws = n_draws;
+                rep.drawn = n_ok;
+                rep.refused = n_refused;
+                struct mg_hdr rh = {MG_MAGIC, MG_REPLY, sizeof rep, h.seq};
+                if (write_full(fd, &rh, sizeof rh) || write_full(fd, &rep, sizeof rep)) {
+                    pipe_leave();
+                    return 0;
+                }
+                early = 1;
+            }
+            const double d0 = now_ms();
+            if (!tr.begin) tr.begin = d0;
             reply = dispatch(&h, buf, &rep);
+            const double d1 = now_ms();
+            if (h.type == MG_TEX) tr.tex += d1 - d0, tr.ntex++, tr.bytes += h.len;
+            else if (h.type == MG_DRAW) tr.draw += d1 - d0, tr.ndraw++;
+            tr.busy += d1 - d0;
+            if (h.type == MG_PRESENT) {
+                if (!access(TRACE_FLAG, F_OK))
+                    printf("T %.1f idle %.1f build %.1f (busy %.1f: tex %u %.1f ms %lluK, draw %u %.1f) present %.1f, waits %u %.1f\n",
+                           d1, tr.begin - tr.end, d0 - tr.begin, tr.busy - (d1 - d0), tr.ntex, tr.tex, tr.bytes >> 10,
+                           tr.ndraw, tr.draw, d1 - d0, tr.nfin, tr.fin);
+                memset(&tr, 0, sizeof tr);
+                tr.end = d1;
+            }
+            if (early && reply > 0) reply = 0;
             if (h.type != MG_DRAW) pipe_leave();
         }
         if (reply < 0) return 1;
@@ -1113,6 +1933,24 @@ static int open_listener(void) {
     return keeper;
 }
 
+static int open_fb(void) {
+    int ffd = open(MG_FB, O_RDWR | O_CREAT, 0666);
+    if (ffd < 0 || ftruncate(ffd, MG_FB_FILE)) {
+        perror(MG_FB);
+        return -1;
+    }
+    fchmod(ffd, 0666);
+    void *map = mmap(NULL, MG_FB_FILE, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
+    close(ffd);
+    if (map == MAP_FAILED) {
+        perror("mmap fb");
+        return -1;
+    }
+    if (fb_map) munmap(fb_map, MG_FB_FILE);
+    fb_map = map;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 3) {
@@ -1139,21 +1977,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("device: %s\n", rwa_device_name(dev));
+    rwa_draw_wait(getenv("MALUM_GPUD_WAIT") != NULL); /* one wait a frame, in finish() */
     if (load_manifest(argv[1], argv[2])) return 1;
 
-    int ffd = open(MG_FB, O_RDWR | O_CREAT, 0666);
-    if (ffd < 0 || ftruncate(ffd, MG_FB_SIZE)) {
-        perror(MG_FB);
-        return 1;
-    }
-    fchmod(ffd, 0666);
-    fb_map = mmap(NULL, MG_FB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
-    if (fb_map == MAP_FAILED) {
-        perror("mmap fb");
-        return 1;
-    }
-
-    close(ffd);
+    if (open_fb()) return 1;
     rwa_set_pipe_lock(pipe_enter, pipe_leave);
     if (start_pipeline_worker()) return 1;
     printf("listening on %s / %s\n", MG_REQ, MG_REP);
@@ -1163,10 +1990,23 @@ int main(int argc, char **argv) {
             perror(MG_REQ);
             return 1;
         }
+        /* macOS empties /private/tmp while it starts, these files too: look at them until somebody connects */
         int rp;
-        do {
-            rp = open(MG_REP, O_WRONLY);
-        } while (rp < 0 && errno == EINTR);
+        while ((rp = open(MG_REP, O_WRONLY | O_NONBLOCK)) < 0 || access(MG_REQ, F_OK) || access(MG_FB, F_OK)) {
+            if (rp >= 0 || errno == ENOENT) {
+                if (rp >= 0) close(rp);
+                close(rq);
+                close(keeper);
+                if ((keeper = open_listener()) < 0 || open_fb()) return 1;
+                rq = open(MG_REQ, O_RDONLY);
+                if (rq < 0) return 1;
+                printf("the pipes had been deleted; made again\n");
+            } else if (errno != ENXIO && errno != EINTR) {
+                break;
+            }
+            usleep(20000);
+        }
+        if (rp >= 0) fcntl(rp, F_SETFL, O_WRONLY);
         if (rp < 0) {
             perror(MG_REP);
             return 1;

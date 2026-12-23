@@ -1,0 +1,621 @@
+--- a/src/compiler/air/air_metal.c
++++ b/src/compiler/air/air_metal.c
+@@ -52,6 +52,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/blend.h"
+ #include "util/blob.h"
++#include "util/set.h"
+ #include "util/driconf.h"
+ #include "util/mesa-blake3.h"
+ #include "util/simple_mtx.h"
+@@ -363,6 +364,10 @@
+     * per index, as the first index bound to it, and the offset each is bound at, two words
+     * an index; and what the compiled state was folded from */
+    unsigned buffer_ids[64], cso_buffer_ids[64];
++
++   /* V3D packs a stored texel in the shader, so the format of every image bound is part of
++    * the compiled state (v3d71_nir_lower_image_store) */
++   enum pipe_format image_formats[RWA_MAX_TEXTURES + 1], cso_image_formats[RWA_MAX_TEXTURES + 1];
+ };
+ 
+ /* The argument-buffer recorder, whose own block is further down beside the encode calls
+@@ -465,37 +470,58 @@
+  * load, a constant, a phi or a select, what reads it; an 8-bit one is an integer. The freedreno screen
+  * never gets here: the Adreno has a half register file and ir3 takes narrow types as they are.
+  */
++/* mov, vecN and bcsel's two values only carry a value: NIR types them uint whatever it is */
+ static bool
+-w16_read_as_int(nir_def *def, unsigned depth)
++w16_carries(const nir_alu_instr *alu, unsigned input)
++{
++   return nir_op_is_vec_or_mov(alu->op) || (alu->op == nir_op_bcsel && input > 0);
++}
++
++/* What reads a value, through whatever carries it: 1 an integer operation, -1 a float one, 0 nothing
++ * that says. BUDGET bounds the walk, which a loop's phis would make endless. */
++static int
++w16_reader(nir_def *def, unsigned depth, unsigned *budget)
+ {
+    nir_foreach_use(src, def) {
++      if (!*budget)
++         return 0;
++      --*budget;
+       nir_instr *use = nir_src_use_instr(src);
++      int r = 0;
+       if (use->type == nir_instr_type_alu) {
+          nir_alu_instr *alu = nir_instr_as_alu(use);
+          const nir_op_info *info = &nir_op_infos[alu->op];
+-         for (unsigned i = 0; i < info->num_inputs; i++) {
++         for (unsigned i = 0; i < info->num_inputs && !r; i++) {
+             if (&alu->src[i].src != src)
+                continue;
+             nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
+-            if (base == nir_type_int || base == nir_type_uint)
+-               return true;
+-            if (base == nir_type_float)
+-               return false;
+-            /* mov, vecN, bcsel's two values: what reads those decides */
+-            if (depth < 4 && alu->def.bit_size == def->bit_size)
+-               return w16_read_as_int(&alu->def, depth + 1);
++            if (w16_carries(alu, i))
++               r = depth < 12 ? w16_reader(&alu->def, depth + 1, budget) : 0;
++            else if (base == nir_type_int || base == nir_type_uint)
++               r = 1;
++            else if (base == nir_type_float)
++               r = -1;
+          }
+-      } else if (use->type == nir_instr_type_phi && depth < 4) {
+-         return w16_read_as_int(&nir_instr_as_phi(use)->def, depth + 1);
++      } else if (use->type == nir_instr_type_phi) {
++         r = depth < 12 ? w16_reader(&nir_instr_as_phi(use)->def, depth + 1, budget) : 0;
+       } else if (use->type == nir_instr_type_intrinsic) {
+          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+          if (nir_intrinsic_has_src_type(intr)) {
+             nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+-            return base == nir_type_int || base == nir_type_uint;
++            r = base == nir_type_int || base == nir_type_uint ? 1 : -1;
+          }
+       }
++      if (r)
++         return r;
+    }
+-   return false;
++   return 0;
++}
++
++static bool
++w16_read_as_int(nir_def *def, unsigned depth)
++{
++   unsigned budget = 400;
++   return w16_reader(def, depth, &budget) > 0;
+ }
+ 
+ static bool
+@@ -504,7 +530,7 @@
+    if (def->bit_size == 8)
+       return true;
+    nir_instr *p = nir_def_instr(def);
+-   if (p->type == nir_instr_type_alu) {
++   if (p->type == nir_instr_type_alu && !w16_carries(nir_instr_as_alu(p), 1)) {
+       nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[nir_instr_as_alu(p)->op].output_type);
+       if (base == nir_type_int || base == nir_type_uint)
+          return true;
+@@ -2716,6 +2742,19 @@
+    return texture_of_shape(device, shape, NULL, why, why_size);
+ }
+ 
++int
++rwa_texture_export(struct rwa_texture *t, unsigned *stride, uint64_t *modifier)
++{
++   struct pipe_screen *screen = t->device->screen;
++   struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD };
++
++   if (!screen->resource_get_handle || !screen->resource_get_handle(screen, NULL, t->res, &wh, 0))
++      return -1;
++   *stride = wh.stride;
++   *modifier = wh.modifier;
++   return (int) wh.handle;
++}
++
+ struct rwa_texture *
+ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
+@@ -4296,6 +4335,27 @@
+  * threadgroup size into the code, so the shader as translated has to stay untouched for
+  * the next size.
+  */
++static bool
++set_image_format(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const enum pipe_format *formats = data;
++   const bool v3d = formats[RWA_MAX_TEXTURES] != PIPE_FORMAT_NONE;
++   if (intr->intrinsic != nir_intrinsic_image_store && intr->intrinsic != nir_intrinsic_image_load)
++      return false;
++   if (!nir_src_is_const(intr->src[0]))
++      return false;
++   unsigned i = nir_src_as_uint(intr->src[0]);
++   if (i >= RWA_MAX_TEXTURES || formats[i] == PIPE_FORMAT_NONE) {
++      /* nothing bound there: a store is dropped, V3D cannot compile one without a format */
++      if (!v3d || intr->intrinsic != nir_intrinsic_image_store)
++         return false;
++      nir_instr_remove(&intr->instr);
++      return true;
++   }
++   nir_intrinsic_set_format(intr, formats[i]);
++   return true;
++}
++
+ static void *
+ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
+                   char *why, size_t why_size)
+@@ -4308,6 +4368,7 @@
+    if (compute->cso && compute->cso_block[0] == block[0] &&
+        compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
+        compute->cso_guarded == guarded &&
++       !memcmp(compute->cso_image_formats, compute->image_formats, sizeof(compute->image_formats)) &&
+        (!compute->info.compares_buffers ||
+         !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
+        (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
+@@ -4334,6 +4395,9 @@
+    fold_buffer_ids(cs, compute->buffer_ids);
+    if (guarded)
+       guard_grid(cs, (unsigned)grid_slot);
++   NIR_PASS(_, cs, nir_opt_constant_folding);
++   NIR_PASS(_, cs, nir_shader_intrinsics_pass, set_image_format, nir_metadata_all,
++            compute->image_formats);
+ 
+    finalize_for_gallium(cs, device->screen);
+ 
+@@ -4362,7 +4426,9 @@
+       struct pipe_compute_state_object_info si = { 0 };
+       device->pipe->get_compute_state_info(device->pipe, cso, &si);
+       unsigned threads = block[0] * block[1] * block[2];
+-      if (si.max_threads && threads > si.max_threads) {
++      /* (V3D answers for one QPU; it spreads a group over them, to max_threads_per_block) */
++      if (si.max_threads && threads > si.max_threads &&
++          strncmp(device->screen->get_name(device->screen), "V3D", 3)) {
+          say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the "
+                             "compiled shader takes at most %u: it uses too many "
+                             "registers for a group that large", threads, si.max_threads);
+@@ -4377,6 +4443,7 @@
+    compute->cso_block[2] = block[2];
+    memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
+    compute->cso_guarded = guarded;
++   memcpy(compute->cso_image_formats, compute->image_formats, sizeof(compute->image_formats));
+    memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
+    return cso;
+ }
+@@ -5459,7 +5526,7 @@
+       h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
+    }
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+-                                        .nr_cbufs = MIN2(color_count, 8u), .samples = 1 };
++                                        .nr_cbufs = MIN2(color_count, 8u), .samples = 0 };
+    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
+       if (!color[i])
+          continue;
+@@ -5532,7 +5599,12 @@
+             size[0], size[1], MAX2(size[2], 1u), &box);
+    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
+    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
+-       MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
++       MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1) &&
++       /* V3D's resource_copy_region is the processor's, texel by texel (30 ms and more for a whole screen, and a
++        * wait for the GPU before it): between textures of one format the GPU does it itself, with a blit */
++       !(sf == df && src->res != dst->res && src->res->target == PIPE_TEXTURE_2D && dst->res->target == PIPE_TEXTURE_2D &&
++         src->device->screen->is_format_supported(src->device->screen, sf, PIPE_TEXTURE_2D, 0, 0,
++                                                  PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))) {
+       pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+                                  layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
+                                  src_level, &box);
+@@ -5554,6 +5626,22 @@
+    return 0;
+ }
+ 
++void
++rwa_texture_scale(struct rwa_texture *src, struct rwa_texture *dst)
++{
++   struct pipe_context *pipe = src->device->pipe;
++   struct pipe_blit_info blit = { 0 };
++   blit.src.resource = src->res;
++   blit.src.format = src->res->format;
++   u_box_3d(0, 0, 0, src->res->width0, src->res->height0, 1, &blit.src.box);
++   blit.dst.resource = dst->res;
++   blit.dst.format = dst->res->format;
++   u_box_3d(0, 0, 0, dst->res->width0, dst->res->height0, 1, &blit.dst.box);
++   blit.mask = PIPE_MASK_RGBA;
++   blit.filter = PIPE_TEX_FILTER_LINEAR;
++   pipe->blit(pipe, &blit);
++}
++
+ int
+ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
+                 size_t dst_offset, size_t size, char *why, size_t why_size)
+@@ -5795,6 +5883,16 @@
+       }
+    }
+ 
++   memset(compute->image_formats, 0, sizeof(compute->image_formats));
++   if (!strncmp(device->screen->get_name(device->screen), "V3D", 3))
++      compute->image_formats[RWA_MAX_TEXTURES] = PIPE_FORMAT_R8G8B8A8_UNORM; /* "is V3D" */
++   for (unsigned r = 0; r < compute->info.num_resources; r++) {
++      unsigned ix = compute->info.resources[r].index;
++      if (!strncmp(device->screen->get_name(device->screen), "V3D", 3) &&
++          compute->info.resources[r].kind == AIR_RESOURCE_IMAGE &&
++          ix < RWA_MAX_TEXTURES && ix < bindings->texture_count && bindings->textures[ix])
++         compute->image_formats[ix] = TEXFMT(bindings->textures[ix]);
++   }
+    void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
+    if (!cso)
+       return -1;
+@@ -5833,7 +5931,7 @@
+    pipe->launch_grid(pipe, &grid);
+    /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
+     * here as after a draw) */
+-   if (device->software || !strncmp(device->screen->get_name(device->screen), "V3D", 3))
++   if (device->software)
+       pipe->flush(pipe, NULL, 0);
+ 
+    /* Waited for here, and not left to rwa_finish, because this is the call that can
+@@ -5842,7 +5940,8 @@
+     * and call it a result. rwa_finish is for a caller that wants to wait again, or to
+     * wait for work dispatched through another pipeline of the same device.
+     */
+-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
++   /* the daemon waits once a frame (rwa_draw_wait(0)); Gallium orders the passes in between */
++   int rc = rwa_draws_waited || device->software ? finish_or_say_why(device, true, "dispatch", why, why_size) : 0;
+    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+    return rc;
+ }
+@@ -5853,6 +5952,25 @@
+    return finish_or_say_why(device, false, "work", why, why_size);
+ }
+ 
++void *
++rwa_submit(struct rwa_device *device)
++{
++   struct pipe_fence_handle *fence = NULL;
++   device->pipe->flush(device->pipe, &fence, 0);
++   return fence;
++}
++
++int
++rwa_submit_wait(struct rwa_device *device, void *fence)
++{
++   struct pipe_fence_handle *f = fence;
++   if (!f)
++      return 0;
++   bool done = device->screen->fence_finish(device->screen, NULL, f, RWA_FENCE_TIMEOUT_NS);
++   device->screen->fence_reference(device->screen, &f, NULL);
++   return done ? 0 : -1;
++}
++
+ /*
+  * ---------------------------------------------------------------------------------------
+  * Drawing.
+@@ -7261,6 +7379,18 @@
+     * compute state there is no threadgroup size to recompile for
+     */
+    void *vs_cso, *fs_cso;
++
++   /* a fragment stage too large to compile as it is (uber_state): its NIR, and what was made of it */
++   nir_shader *uber;
++   struct uber_variant {
++      struct uber_dep { uint16_t buffer; uint16_t size; uint32_t offset; uint8_t bytes[32]; } *deps;
++      unsigned num_deps;
++      void *cso;
++      uint8_t sw_pair[RWA_MAX_TEXTURES];
++   } *ubers;
++   unsigned num_ubers;
++   const uint8_t *inline_data[16];
++   unsigned inline_size[16];
+    void *blend, *dsa, *rast, *rast_scissor, *velem;
+    /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
+     * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
+@@ -7510,6 +7640,185 @@
+    return cso;
+ }
+ 
++void
++rwa_render_inline(struct rwa_render *render, const void *const data[16], const unsigned size[16])
++{
++   for (unsigned i = 0; i < 16; i++) {
++      render->inline_data[i] = data[i];
++      render->inline_size[i] = data[i] ? size[i] : 0;
++   }
++}
++
++/* The loads an integer condition is computed from, through integer arithmetic only: the opcodes and
++ * flags of a program, and not a colour or an opacity, which would make a variant a frame. False when
++ * something else is in it. */
++static bool
++uber_control_loads(nir_def *def, struct set *loads, unsigned depth)
++{
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_load_const)
++      return true;
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++      if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[1]))
++         return false;
++      _mesa_set_add(loads, in);
++      return true;
++   }
++   if (instr->type != nir_instr_type_alu || depth > 24)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   const nir_op_info *info = &nir_op_infos[alu->op];
++   for (unsigned i = 0; i < info->num_inputs; i++) {
++      if (nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float)
++         return false;
++   }
++   bool all = true;
++   for (unsigned i = 0; i < info->num_inputs; i++)
++      all &= uber_control_loads(alu->src[i].src.ssa, loads, depth + 1);
++   return all;
++}
++
++/* The outermost conditions nothing has decided yet, one level at a time, so that what a variant
++ * depends on is what its program reaches and not every field the shader could read. */
++static void
++uber_visit(struct exec_list *list, struct set *loads)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_loop) {
++         uber_visit(&nir_cf_node_as_loop(node)->body, loads);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         struct set *mine = _mesa_pointer_set_create(NULL);
++         bool decided = uber_control_loads(nif->condition.ssa, mine, 0) && mine->entries;
++         if (decided) {
++            set_foreach(mine, e)
++               _mesa_set_add(loads, e->key);
++         } else {
++            uber_visit(&nif->then_list, loads);
++            uber_visit(&nif->else_list, loads);
++         }
++         _mesa_set_destroy(mine, NULL);
++      }
++   }
++}
++
++static void
++uber_optimize(nir_shader *s)
++{
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, s, nir_opt_copy_prop);
++      NIR_PASS(progress, s, nir_opt_constant_folding);
++      NIR_PASS(progress, s, nir_opt_dead_cf);
++      NIR_PASS(progress, s, nir_opt_remove_phis);
++      NIR_PASS(progress, s, nir_opt_dce);
++   } while (progress);
++}
++
++static unsigned
++uber_size(const nir_shader *s)
++{
++   unsigned n = 0;
++   nir_foreach_function_impl(impl, s) {
++      nir_foreach_block(block, impl)
++         n += exec_list_length(&block->instr_list);
++   }
++   return n;
++}
++
++/* The state of an uber shader for the program its buffers hold now, made the first time it is met. */
++static struct uber_variant *
++uber_state(struct rwa_render *render, char *why, size_t why_size)
++{
++   for (unsigned v = 0; v < render->num_ubers; v++) {
++      struct uber_variant *u = &render->ubers[v];
++      bool same = true;
++      for (unsigned i = 0; i < u->num_deps && same; i++) {
++         const struct uber_dep *d = &u->deps[i];
++         same = d->offset + d->size <= render->inline_size[d->buffer] &&
++                !memcmp(render->inline_data[d->buffer] + d->offset, d->bytes, d->size);
++      }
++      if (same)
++         return u;
++   }
++
++   struct timespec t0, t1;
++   clock_gettime(CLOCK_MONOTONIC, &t0);
++   nir_shader *s = nir_shader_clone(NULL, render->uber);
++   struct uber_dep *deps = NULL;
++   unsigned nd = 0, rounds = 0, before = uber_size(s);
++   for (; rounds < 400; rounds++) {
++      struct set *loads = _mesa_pointer_set_create(NULL);
++      nir_foreach_function_impl(impl, s)
++         uber_visit(&impl->body, loads);
++      if (getenv("RWA_INLINE_ALL")) {
++         nir_foreach_function_impl(impl, s) {
++            nir_foreach_block(block, impl) {
++               nir_foreach_instr(instr, block) {
++                  nir_intrinsic_instr *in = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
++                  if (in && in->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(in->src[0]) && nir_src_is_const(in->src[1]))
++                     _mesa_set_add(loads, in);
++               }
++            }
++         }
++      }
++      unsigned done = 0;
++      set_foreach(loads, e) {
++         nir_intrinsic_instr *in = (nir_intrinsic_instr *)e->key;
++         unsigned buf = nir_src_as_uint(in->src[0]), off = nir_src_as_uint(in->src[1]);
++         unsigned bits = in->def.bit_size, nc = in->def.num_components, size = nc * bits / 8;
++         if (bits < 8 || size > 32 || buf >= 16 || off + size > render->inline_size[buf])
++            continue;
++         const uint8_t *from = render->inline_data[buf] + off;
++         struct uber_dep *grown = realloc(deps, (nd + 1) * sizeof(*deps));
++         if (!grown)
++            continue;
++         deps = grown;
++         deps[nd] = (struct uber_dep){ .buffer = buf, .size = size, .offset = off };
++         memcpy(deps[nd++].bytes, from, size);
++         nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
++         memset(cv, 0, sizeof(cv));
++         for (unsigned c = 0; c < nc; c++)
++            memcpy(&cv[c], from + c * bits / 8, bits / 8);
++         nir_builder b = nir_builder_at(nir_before_instr(&in->instr));
++         nir_def_replace(&in->def, nir_build_imm(&b, nc, bits, cv));
++         done++;
++      }
++      _mesa_set_destroy(loads, NULL);
++      if (!done)
++         break;
++      uber_optimize(s);
++   }
++   nir_foreach_function_impl(impl, s)
++      nir_progress(true, impl, nir_metadata_none);
++   unsigned after = uber_size(s);
++   struct uber_variant *grown = realloc(render->ubers, (render->num_ubers + 1) * sizeof(*grown));
++   if (!grown) {
++      say(why, why_size, "out of memory");
++      free(deps);
++      ralloc_free(s);
++      return NULL;
++   }
++   render->ubers = grown;
++   struct uber_variant *u = &render->ubers[render->num_ubers];
++   memset(u, 0, sizeof(*u));
++   u->deps = deps;
++   u->num_deps = nd;
++   u->cso = make_stage_cso(render->device, s, u->sw_pair, why, why_size);
++   ralloc_free(s);
++   if (!u->cso) {
++      free(deps);
++      return NULL;
++   }
++   render->num_ubers++;
++   clock_gettime(CLOCK_MONOTONIC, &t1);
++   printf("uber shader variant %u: %u -> %u instructions, %u values, %u rounds, %.0f ms\n", render->num_ubers,
++          before, after, nd, rounds, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
++   return u;
++}
++
+ /* A pipeline's stage given back: deleted when no other pipeline has it (make_stage_cso). */
+ static void
+ release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
+@@ -8851,11 +9160,14 @@
+    lib_pipe_enter();
+    locked = true;
+    double t_cso = cost_now_ms();
+-   if (device->software || !strncmp(device->screen->get_name(device->screen), "V3D", 3))
++   if (device->software)
+       render->sw_fbfetch = fbfetch_mask(fs);
+-   render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
++   if (uber_size(fs) > 4000 && !getenv("RWA_WHOLE_SHADERS"))
++      render->uber = nir_shader_clone(NULL, fs);
++   else
++      render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
+    render->times_ms[3] = cost_now_ms() - t_cso;
+-   if (!render->fs_cso)
++   if (!render->fs_cso && !render->uber)
+       goto fail;
+    t_cso = cost_now_ms();
+    render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
+@@ -9083,6 +9395,13 @@
+       pipe->bind_vs_state(pipe, NULL);
+       release_stage_cso(render->device, MESA_SHADER_VERTEX, render->vs_cso);
+    }
++   for (unsigned i = 0; i < render->num_ubers; i++) {
++      pipe->bind_fs_state(pipe, NULL);
++      release_stage_cso(render->device, MESA_SHADER_FRAGMENT, render->ubers[i].cso);
++      free(render->ubers[i].deps);
++   }
++   free(render->ubers);
++   ralloc_free(render->uber);
+    if (render->fs_cso) {
+       pipe->bind_fs_state(pipe, NULL);
+       release_stage_cso(render->device, MESA_SHADER_FRAGMENT, render->fs_cso);
+@@ -9216,6 +9535,14 @@
+ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+                 char *why, size_t why_size)
+ {
++   void *fs_now = render->fs_cso;
++   if (render->uber) {
++      struct uber_variant *u = uber_state(render, why, why_size);
++      if (!u)
++         return -1;
++      fs_now = u->cso;
++      memcpy(render->frag_sw_pair, u->sw_pair, sizeof(render->frag_sw_pair));
++   }
+    struct rwa_device *device = render->device;
+    struct pipe_context *pipe = device->pipe;
+    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
+@@ -9510,7 +9837,9 @@
+     * description held by value in the framebuffer state (no create_surface, no reference to
+     * give back): the texture, its format, level 0 and layer 0.
+     */
+-   /* pipe_framebuffer_state.samples is filled in although nothing here reads it: both
++   /* V3D does read .samples, and takes 1 for a 4x multisampled pass: a pass of one sample says 0 there.
++    *
++    * For the other drivers it is filled in although nothing here reads it: both
+     * drivers take the pass's sample count off the attachments instead
+     * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
+     * field left at zero that happens to mean "one sample" is a thing to be found out by
+@@ -9518,7 +9847,7 @@
+     */
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+                                         .nr_cbufs = draw->color_count,
+-                                        .samples = samples };
++                                        .samples = samples > 1 ? samples : 0 };
+    for (unsigned i = 0; i < draw->color_count; i++) {
+       fb.cbufs[i].texture = draw->color[i]->res;
+       fb.cbufs[i].format = TEXFMT(draw->color[i]);
+@@ -9589,7 +9918,7 @@
+    pipe->bind_rasterizer_state(pipe, rast);
+    pipe->bind_vs_state(pipe, render->vs_cso);
+    void *probe_fs = (probe_flags() & 2) ? probe_white_fs(device) : NULL;
+-   pipe->bind_fs_state(pipe, probe_fs ? probe_fs : render->fs_cso);
++   pipe->bind_fs_state(pipe, probe_fs ? probe_fs : fs_now);
+ 
+    /*
+     * The vertex state, bound on BOTH paths and never NULL.
+@@ -9829,7 +10158,7 @@
+        * finish metal_sync=1 waits for does. (The black ground once laid to its absence was a run
+        * too short to reach the fourth frame: Documentation/metal-glass.md. The phone's GPU is not
+        * touched.) */
+-      if (device->software || !strncmp(device->screen->get_name(device->screen), "V3D", 3))
++      if (device->software)
+          pipe->flush(pipe, NULL, 0);
+    }
+ 
+--- a/src/compiler/air/air_metal.h
++++ b/src/compiler/air/air_metal.h
+@@ -629,6 +629,8 @@
+ unsigned rwa_render_patch_vertices(const struct rwa_render *render);
+ 
+ /* Metal's blit encoder (air_metal.c): copies between textures and buffers, fills, mipmaps. */
++/* the whole of src drawn into the whole of dst, smoothed */
++void rwa_texture_scale(struct rwa_texture *src, struct rwa_texture *dst);
+ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
+ 		     const unsigned src_origin[3], const unsigned size[3],
+ 		     struct rwa_texture *dst, unsigned dst_slice, unsigned dst_level,
+@@ -681,6 +683,13 @@
+ 
+ /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
+ int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
++/* rwa_finish in two halves: hand all queued work to the GPU, and wait for it. The wait touches only the
++ * screen, so another thread may do it while this one queues the next frame. NULL: nothing to wait for. */
++void *rwa_submit(struct rwa_device *device);
++int rwa_submit_wait(struct rwa_device *device, void *fence);
++/* The texture's memory for another process: a dmabuf descriptor (the caller's to close) with its row stride and DRM
++ * format modifier, or -1. */
++int rwa_texture_export(struct rwa_texture *texture, unsigned *stride, uint64_t *modifier);
+ /* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
+ void rwa_draw_wait(int wait);
+ /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
+@@ -1474,6 +1483,10 @@
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+ };
+ 
++/* The bytes of the fragment buffers (by Metal index) the next rwa_render_draw is given, for a
++ * shader that runs a program it reads from them (CoreAnimation's Xghf*, 24,000 instructions): it is
++ * compiled for the program it has instead (uber_state). They are read during that call only. */
++void rwa_render_inline(struct rwa_render *render, const void *const data[16], const unsigned size[16]);
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+ 		    char *why, size_t why_size);
+ 

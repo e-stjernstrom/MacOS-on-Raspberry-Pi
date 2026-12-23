@@ -1,0 +1,801 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 31df668..ad00ca6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -48,6 +48,7 @@ add_executable(ikernel
+   kernel/iosurface.cpp
+   kernel/scaler.cpp
+   kernel/gpu.cpp
++  kernel/v3d_bridge.cpp
+   kernel/shm.cpp
+   kernel/sem.cpp
+   kernel/proc.cpp
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index 0630827..dd89aaf 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -5,6 +5,7 @@
+ #include <fcntl.h>
+ #include <linux/futex.h>
+ #include <netinet/in.h>
++#include <sched.h>
+ #include <signal.h>
+ #include <string>
+ #include <string_view>
+@@ -277,6 +278,40 @@ Sys open_haptic(int flags) {
+ 
+ // Guest processes share the host UID. Keep both FIFOs outside the guest root and
+ // restrict the device nodes to the iPhone audio service.
++// macOS's IPConfiguration sends ARP probes through /dev/bpfN before it takes a manual address, and publishes the
++// service (router, DNS) only after they went unanswered. Linux owns the interface and has settled that already:
++// what configd writes here goes nowhere and nothing ever arrives.
++bool bpf_user() { return identity::mac() && !strcmp(g_exe_path, "/usr/libexec/configd"); }
++
++Sys open_bpf(int flags) {
++  static std::atomic_flag busy = ATOMIC_FLAG_INIT;
++  static int peers[16];
++  static int count = 0;
++  int fd[2];
++  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fd) != 0) return host(-1);
++  while (busy.test_and_set(std::memory_order_acquire)) sched_yield();
++  int kept = 0;
++  for (int i = 0; i < count; ++i) {  // drop the far ends of devices closed since
++    char junk[4096];
++    ssize_t n;
++    while ((n = recv(peers[i], junk, sizeof junk, MSG_DONTWAIT)) > 0) {}
++    if (n == 0) close(peers[i]);
++    else peers[kept++] = peers[i];
++  }
++  count = kept;
++  bool room = count < 16;
++  if (room) peers[count++] = fd[1];
++  busy.clear(std::memory_order_release);
++  if (!room) {
++    close(fd[0]);
++    close(fd[1]);
++    return Sys::fail(d::EBUSY_);
++  }
++  if (!(flags & O_CLOEXEC)) fcntl(fd[0], F_SETFD, 0);
++  if (flags & O_NONBLOCK) fcntl(fd[0], F_SETFL, O_NONBLOCK);
++  return host(fd[0]);
++}
++
+ Sys open_microphone(int dflags, bool demand) {
+   // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
+   const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
+@@ -414,6 +449,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+     return host(hostlink::audio_open(lflags & O_CLOEXEC));
+   }
+   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
++  if (!strncmp(host_path, "/dev/bpf", 8) && bpf_user()) return open_bpf(lflags);
+   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
+   if (!strcmp(host_path, torch::kDevice))
+     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
+@@ -644,6 +680,8 @@ Sys do_fcntl(const uint64_t* a) {
+     case 44:   // F_RDADVISE
+     case 45:   // F_RDAHEAD
+     case 51:   // F_FULLFSYNC
++    case 73:   // F_SETNOSIGPIPE
++    case 74:   // F_GETNOSIGPIPE
+     case 85:   // F_BARRIERFSYNC
+     case 101:  // F_SPECULATIVE_READ
+       return Sys::ok();
+@@ -1788,6 +1826,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+       Sys net_res;
+       if (wifi::handle_ioctl(fd, req, a[2], &net_res)) return net_res;
+       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
++      if (bpf_user()) {
++        if (req == 0x40044266u || req == 0xc0044266u) {  // BIOCGBLEN, BIOCSBLEN
++          const uint32_t len = 4096;
++          if (!a[2] || !vm::range_in_guest(a[2], 4)) return Sys::fail(d::EFAULT_);
++          memcpy(gp<void>(a[2]), &len, 4);
++          return Sys::ok();
++        }
++        if (req == 0x4004426au) {  // BIOCGDLT: DLT_EN10MB
++          const uint32_t dlt = 1;
++          if (!a[2] || !vm::range_in_guest(a[2], 4)) return Sys::fail(d::EFAULT_);
++          memcpy(gp<void>(a[2]), &dlt, 4);
++          return Sys::ok();
++        }
++        if ((req & 0xff00u) == 0x4200u) return Sys::ok();  // the other BIOC settings
++        // The address and the flags are the host's; configd asks for what it already has.
++        if (req == 0x8040691au || req == 0x80206919u || req == 0x80206910u) return Sys::ok();
++      }
+       switch (req) {
+         case 0x800c6502u: {  // SIOCSKEVFILT: the kernel event socket's filter
+           if (wifi::enabled() && wifi::set_kev_filter(fd, a[2], &net_res)) return net_res;
+diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
+index 8221100..4a89b20 100644
+--- a/kernel/hostlink.cpp
++++ b/kernel/hostlink.cpp
+@@ -97,6 +97,7 @@ struct PanelClient {
+   int fd;
+   bool gone = false;  // its connection ended (under g_lock)
+   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
++  bool no_frames = false;  // it takes no pictures at all: it reads them elsewhere, or nobody looks (under g_lock)
+   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
+ };
+ std::atomic<InputSink> g_sink{nullptr};
+@@ -203,6 +204,8 @@ void* touch_main(void* arg) {
+     } else if (magic == kNoPicturesMagic) {
+       pthread_mutex_lock(&g_lock);
+       client->host_shown = w[0] == 0;
++      client->no_frames = w[0] == 2;
++      pthread_cond_broadcast(&g_cond);
+       pthread_mutex_unlock(&g_lock);
+       continue;
+     } else if (magic == kCursorOptInMagic) {
+@@ -351,6 +354,13 @@ void* serve_client(void* arg) {
+                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
+       if (gone || power_changed || sensor || cursor_img || cursor_pos_changed) break;
+ 
++      if (client.no_frames) {
++        seen = g_changes - 1;  // when it wants them again: the picture as it is then
++        seen_host = g_host_changes;
++        sent_hash = 0;
++        pthread_cond_wait(&g_cond, &g_lock);
++        continue;
++      }
+       if (g_changes == seen) {
+         pthread_cond_wait(&g_cond, &g_lock);
+         continue;
+diff --git a/kernel/iokit.cpp b/kernel/iokit.cpp
+index 39c2eba..b87f3f2 100644
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -30,6 +30,25 @@
+ #include "battery.h"
+ #include "commpage.h"
+ #include "gpu.h"
++#include <sys/prctl.h>
++#include "v3d_bridge.h"
++
++static bool v3d_for_here() {
++  if (!idroid::v3d::active()) return false;
++  if (!idroid::gpu::present()) return true;
++  // --v3d with --gpu-only NAME: the desktop is the Pi's, the named programs have the complete (software) Metal
++  if (idroid::gpu::restricted()) return idroid::gpu::kept_from_here();
++  char comm[32] = {};
++  if (prctl(PR_GET_NAME, comm, 0, 0, 0) == 0) {
++    if (!strcmp(comm, "Calculator") || !strncmp(comm, "Activity Monit", 14) ||
++        !strncmp(comm, "System Settings", 15) || !strcmp(comm, "TextEdit") ||
++        !strcmp(comm, "Notes") || !strcmp(comm, "Terminal") ||
++        !strncmp(comm, "v3d_", 4) || !strncmp(comm, "metal_", 6)) {
++      return true;
++    }
++  }
++  return false;
++}
+ #include "hostlink.h"
+ #include "iosurface.h"
+ #include "ipc.h"
+@@ -549,13 +568,14 @@ void add_virtual_services() {
+   }
+ 
+   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+-  if (!gpu::present()) return;
++  if (!gpu::present() && !v3d::active()) return;
+   auto str = [](const char* s) {
+     Value v;
+     v.t = Value::kString;
+     v.s = s;
+     return v;
+   };
++  const bool use_v3d = v3d_for_here();
+   Node n;
+   n.name = n.cls = "RgfxAccelerator";
+   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
+@@ -563,8 +583,8 @@ void add_virtual_services() {
+   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
+                   {"IOProviderClass", str("IOResources")},
+                   {"IOMatchCategory", str(gpu::kServiceClass)},
+-                  {"MetalPluginName", str("reims-graphics")},
+-                  {"MetalPluginClassName", str("RgfxMetalDevice")}};
++                  {"MetalPluginName", str(use_v3d ? "RavynV3DMetal" : "reims-graphics")},
++                  {"MetalPluginClassName", str(use_v3d ? "RavynV3DMTLDevice" : "RgfxMetalDevice")}};
+   publish(std::move(n));
+ }
+ 
+@@ -1232,7 +1252,7 @@ bool prop_match(const Value& props, const Value& want) {
+ bool matches(int i, const Value& m) {
+   const Node& n = g_nodes[i];
+   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
+-  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
++  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here() && !v3d_for_here()) return false;
+   if (const Value* v = m.get("IOProviderClass"))
+     if (!conforms(n, v->s)) return false;
+   if (const Value* v = m.get("IOClass"))
+@@ -1670,6 +1690,66 @@ uint64_t frames_now_ns() {
+ }
+ uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
+ 
++// ---- frame info --------------------------------------------------------------------------------
++//
++// The framebuffer driver tells its client about each swap once it is on the glass: the
++// compositor asks which details there are (method 74: name by index), gives a port and a
++// callback for notifications of type 3 (io_connect_set_notification_port, method 72: callback,
++// reference, type, 0) and the details it wants, as a mask (method 73). Then each shown swap is an
++// IOAsyncCompletion message: the mask, the swap's id and the values in the mask's order.
++// WindowServer puts a redraw off while one frame is under way and does it when that frame is
++// reported shown (SkyLight's display_present_handler). Unreported, the redraw came only with
++// the next input, and the screen stood still until then.
++const char* const kFrameInfoTags[] = {"Presentation_time", "Requested_presentation", "Vbl_FrameTime"};
++constexpr uint32_t kFrameInfoTagCount = 3;
++constexpr uint32_t kFrameInfoType = 3;
++struct FrameInfoClient {
++  uint32_t port = 0;  // the client's receive right, by name
++  uint64_t func = 0, ref = 0;
++  uint32_t mask = 0;
++  uint64_t conn = 0;
++};
++std::mutex g_frame_info_lock;
++FrameInfoClient g_frame_info;
++
++void frame_info_shown(uint32_t swap_id) {
++  FrameInfoClient c;
++  {
++    std::lock_guard<std::mutex> hold(g_frame_info_lock);
++    c = g_frame_info;
++  }
++  const uint32_t mask = c.mask & ((1u << kFrameInfoTagCount) - 1);
++  if (!c.port || !c.func || !mask || !swap_id) return;
++  const uint64_t now = commpage::absolute_time();
++  struct {
++    uint32_t bits, size, remote, local, voucher, id;
++    uint32_t content_size, type;
++    uint64_t reference[8];
++    int32_t result;
++    uint64_t args[2 + kFrameInfoTagCount];
++  } __attribute__((packed)) msg{};
++  uint32_t n = 0;
++  msg.args[n++] = mask;
++  msg.args[n++] = swap_id;
++  for (uint32_t k = 0; k < kFrameInfoTagCount; ++k)
++    if (mask >> k & 1) msg.args[n++] = now;  // every one of them a time: shown now, as asked
++  msg.content_size = 4 + 8 * n;
++  msg.type = 150;  // kIOAsyncCompletionNotificationType
++  msg.reference[1] = c.func;
++  msg.reference[2] = c.ref;
++  msg.bits = 20;  // MAKE_SEND
++  msg.remote = c.port;
++  msg.id = 53;  // kOSNotificationMessageID
++  msg.size = static_cast<uint32_t>(offsetof(decltype(msg), args)) + 8 * n;
++  const uint64_t r = ipc::kernel_send(c.port, 20, reinterpret_cast<const uint8_t*>(&msg), msg.size);
++  static bool said = false;
++  if (!said) {
++    said = true;
++    logf("framebuffer: swaps are reported shown (details %#x, first swap %u, send %#llx)", mask, swap_id,
++         (unsigned long long)r);
++  }
++}
++
+ // --log frames: once a second while swaps come, how many were shown, and how long they stood
+ // behind the swaps before them and then waited for their pictures (mean and longest).
+ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
+@@ -1747,6 +1827,7 @@ void* show_swaps(void*) {
+     if (swap.held) iosurface::unhold(swap.surface);
+     copied = copied || composed;
+     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
++    frame_info_shown(swap.id);
+     // The surfaces of the swap before are off the glass.
+     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+     shown = std::move(swap.signals);
+@@ -1793,6 +1874,7 @@ void swap_end(Swap swap) {
+     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
+       hold.unlock();
+       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
++      frame_info_shown(swap.id);
+       return;
+     }
+     g_swaps.clear();
+@@ -1801,6 +1883,7 @@ void swap_end(Swap swap) {
+       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
+       hold.unlock();
+       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
++      frame_info_shown(swap.id);
+       return;
+     }
+     pthread_detach(thread);
+@@ -1895,6 +1978,8 @@ void reset_after_fork() {
+   // (Left, not cleared: the references their layers hold are the parent's to give back.)
+   new (&g_swaps) std::deque<Swap>();
+   g_swaps_pid = 0;
++  new (&g_frame_info_lock) std::mutex();
++  g_frame_info = {};
+   g_cursor_hash = 0;
+   g_cursor_hash_w = 0;
+   g_cursor_hash_h = 0;
+@@ -3300,6 +3385,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+       Connection& c = *conn;
+       const Node& n = g_nodes[c.node];
+       uint32_t mtype = rd.u32();
++      if (v3d_for_here() && conforms(n, gpu::kServiceClass)) {
++        uint64_t addr = 0, sz = 0;
++        int32_t r = v3d::map_memory(mtype, &addr, &sz);
++        if (r) { out.ret = r; return true; }
++        out.u64(addr);
++        out.u64(sz);
++        return true;
++      }
+       if (c.type == kHidFastPathClientType) {
+         if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
+         if (!c.fast_path) {
+@@ -3372,6 +3465,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
+         std::lock_guard<std::mutex> hold(g_hid_lock);
+         hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
++      } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
++        std::lock_guard<std::mutex> hold(g_frame_info_lock);
++        g_frame_info.port = rq.nports ? rq.ports[0] : 0;
++        g_frame_info.conn = rq.kobj_data;
+       }
+       return true;
+     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
+@@ -3382,8 +3479,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+         conn->report_queue = 0;
+         conn->home_button = false;
+       }
++      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim") {
++        std::lock_guard<std::mutex> hold(g_frame_info_lock);
++        if (g_frame_info.port && g_frame_info.conn == rq.kobj_data) g_frame_info = {};
++      }
+       if (rq.id == 2816 && conn) {
+-        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
++        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) {
++          if (v3d_for_here()) v3d::close_client();
++          else gpu::close(conn->type);
++        }
+         release_fast_path(*conn);
+       }
+       if (rq.id == 2828 || rq.id == 2821) {
+@@ -3404,7 +3508,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+       if (!need_node()) return true;
+       uint32_t type = rd.u32();
+       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+-      if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
++      if (conforms(g_nodes[node], gpu::kServiceClass) && !v3d_for_here() && type == gpu::kEventClient) {
+         // A shared event's port: no connection of this process's, an object every process
+         // that is handed it reads the same.
+         const uint64_t name = gpu::event_port_open();
+@@ -3414,7 +3518,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+         return true;
+       }
+       if (conforms(g_nodes[node], gpu::kServiceClass)) {
+-        if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
++        if (v3d_for_here()) {
++          if (!v3d::open_client()) { out.ret = kIOReturnNoDevice; return true; }
++        } else {
++          if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
++        }
+       }
+       if (conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) {
+         out.ret = kIOReturnUnsupported;
+@@ -3461,7 +3569,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
+       // The GPU bundle's calls are every frame's: in the log only with the traps.
+       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
+-      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
++      const bool gpu_call = (event_port || (conn && (conn->type == gpu::kBundleClient || v3d_for_here()) &&
+                                             conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
+                             !log_on(Log::kTrap);
+       if (!event_port && !conn) {
+@@ -3548,22 +3656,38 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+         }
+       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
+         std::vector<uint8_t> so;
+-        int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
+-                                oscal, so);
+-        if (r) {
+-          ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
+-          out.ret = r;
+-          return true;
++        if (v3d_for_here()) {
++          std::string in_str(reinterpret_cast<const char*>(inband.data()), inband.size());
++          std::string out_str;
++          int32_t r = v3d::call_method(selector, scalars, in_str, oscal, out_str);
++          if (r) {
++            ILOG(kMissing, "V3D client %#x method %u -> %#x", cn.type, selector, r);
++            out.ret = r;
++            return true;
++          }
++          so.assign(out_str.begin(), out_str.end());
++        } else {
++          int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
++                                  oscal, so);
++          if (r) {
++            ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
++            out.ret = r;
++            return true;
++          }
+         }
+         if (ool_addr && ool_out) {
+           if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+             out.ret = kIOReturnBadArgument;
+             return true;
+           }
+-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
++          if (!so.empty()) memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+           ool_written = so.size();
+           inband_out = 0;
+         } else {
++          if (so.size() > inband_out) {
++            out.ret = kIOReturnBadArgument;
++            return true;
++          }
+           obytes = so;
+           inband_out = static_cast<uint32_t>(so.size());
+         }
+@@ -3667,7 +3791,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+           // A cursor-only update can still name the previous desktop surface. Leave it
+           // on screen instead of submitting another present for it. Keep the existing
+           // surface selection for other masks, including requests without a mask.
+-          const bool cursor_only = active_mask == kCursorLayer;
++          const bool cursor_only = false; // always send frame so web-panel/hdmi show live cursor
+           Swap swap;
+           swap.id = ids[0];
+           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
+@@ -3722,7 +3846,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
+           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
+           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
+             swap_end(std::move(swap));
++          } else {
++            frame_info_shown(swap.id);  // nothing to show for it: done as it is given
+           }
++        } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // notifications on
++          std::lock_guard<std::mutex> hold(g_frame_info_lock);
++          g_frame_info.func = scalars[0];
++          g_frame_info.ref = scalars[1];
++        } else if (selector == 73 && scalars.size() >= 2 && scalars[0] == kFrameInfoType) {  // which details
++          std::lock_guard<std::mutex> hold(g_frame_info_lock);
++          g_frame_info.mask = static_cast<uint32_t>(scalars[1]);
++        } else if (selector == 74 && identity::mac() && scalars.size() == 1 && scalar_out >= 1) {  // their names
++          if (scalars[0] >= kFrameInfoTagCount) { out.ret = kIOReturnBadArgument; return true; }
++          oscal[0] = kFrameInfoTagCount;  // [1]: 0, by message and not by a shared queue
++          if (inband_out) snprintf(reinterpret_cast<char*>(obytes.data()), inband_out, "%s", kFrameInfoTags[scalars[0]]);
+         }
+       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
+         // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8
+diff --git a/kernel/isa_compat.cpp b/kernel/isa_compat.cpp
+index bf5dcc1..97dfca7 100644
+--- a/kernel/isa_compat.cpp
++++ b/kernel/isa_compat.cpp
+@@ -363,9 +363,21 @@ bool emulate(ucontext_t* uc) {
+     g_cntpct.store(true, std::memory_order_relaxed);
+     if (rewrite_page(m.pc)) return true;
+   }
++  if (insn == 0xd50330ffu || (insn & 0xfffff0ffu) == 0xd50340dfu) {  // SB / MSR DIT
++    m.pc += 4;
++    return true;
++  }
++  if ((insn & 0xffffffe0u) == 0xd53b42a0u) {  // MRS xN, DIT
++    const unsigned rt = insn & 31;
++    if (rt != 31) m.regs[rt] = 0;
++    m.pc += 4;
++    return true;
++  }
+   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
+       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
+-      op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
++      op == 0xd53be040u ||  // mrs xN, CNTVCT_EL0
++      op == 0xd53be0a0u ||  // mrs xN, CNTPCTSS_EL0
++      op == 0xd53be0c0u) {  // mrs xN, CNTVCTSS_EL0
+     const unsigned rt = insn & 31;
+     if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
+     m.pc += 4;
+diff --git a/kernel/mach.cpp b/kernel/mach.cpp
+index 8342469..66604c7 100644
+--- a/kernel/mach.cpp
++++ b/kernel/mach.cpp
+@@ -215,9 +215,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
+       if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != mig::Kobj::kTask ||
+           static_cast<int>(data) != ipc::current_task())
+         return 16;  // KERN_INVALID_TASK
+-      uint64_t bytes = 0;
+-      int kr = vm::reclaim_update_accounting(&bytes);
++      uint64_t bytes = 0, ts = 0;
++      int kr = vm::reclaim_update_accounting(&bytes, &ts);
+       if (!kr && a[1] && !copy_out(a[1], &bytes, sizeof bytes)) return 1;  // KERN_INVALID_ADDRESS
++      if (!kr && a[2] && !copy_out(a[2], &ts, sizeof ts)) return 1;
+       return static_cast<uint64_t>(kr);
+     }
+ 
+diff --git a/kernel/main.cpp b/kernel/main.cpp
+index 40167ac..e0b91f8 100644
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -20,6 +20,7 @@
+ #include "fileport.h"
+ #include "sensors.h"
+ #include "gpu.h"
++#include "v3d_bridge.h"
+ #include "hostlink.h"
+ #include "identity.h"
+ #include "torch.h"
+@@ -176,6 +177,11 @@ int main(int argc, char** argv) {
+     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
+     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
+     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
++    else if (!strcmp(argv[i], "--v3d")) {
++      const char* dev = "/dev/dri/renderD128";
++      if (i + 1 < argc && strncmp(argv[i + 1], "/dev/", 5) == 0) dev = argv[++i];
++      v3d::enable(dev);
++    }
+     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
+     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
+@@ -289,6 +295,7 @@ int main(int argc, char** argv) {
+   iosurface::init();
+   iokit::init_input();
+   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
++  if (v3d::active()) v3d::set_panel_dims(iokit::g_panel_width, iokit::g_panel_height);
+   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
+   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
+   if (first_pid == 1) gpu::write_corevideo_alignment();
+diff --git a/kernel/mig.cpp b/kernel/mig.cpp
+index b7f4a2a..a74e314 100644
+--- a/kernel/mig.cpp
++++ b/kernel/mig.cpp
+@@ -1054,9 +1054,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
+         n = r.simple(KERN_INVALID_ARGUMENT);
+         return 0;
+       }
+-      uint64_t bytes = 0;
+-      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &bytes);
+-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
++      uint64_t out[2] = {};
++      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &out[0], &out[1]);
++      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
+       return 0;
+     }
+     case gen::MIG_mach_vm_deferred_reclamation_buffer_resize: {
+@@ -1069,9 +1069,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
+         n = r.simple(KERN_INVALID_ARGUMENT);
+         return 0;
+       }
+-      uint64_t bytes = 0;
+-      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &bytes);
+-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
++      uint64_t out[2] = {};
++      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &out[0], &out[1]);
++      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
+       return 0;
+     }
+     case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
+diff --git a/kernel/proc.cpp b/kernel/proc.cpp
+index ca58329..04fe171 100644
+--- a/kernel/proc.cpp
++++ b/kernel/proc.cpp
+@@ -309,6 +309,76 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
+   return r;
+ }
+ 
++// A script: a file that begins with "#!" names the program that runs it, and that program's words, on its
++// first line. As in XNU (exec_shell_imgact): the line ends at a newline or '#' within the file's first 512
++// bytes, words are split at spaces and tabs (Linux passes them as one), and the interpreter may not be a script itself.
++struct Script {
++  bool is = false;
++  char text[513];
++  const char* words[64];
++  int nwords = 0;
++};
++constexpr int kENOEXEC = 8;
++
++// What the file at `hpath` is: 0 with `out->is` for a script, 0 for a Mach-O file or one that cannot be read
++// (the loader decides), ENOEXEC for anything else. A shell runs a file itself on that error.
++int read_script(const char* hpath, Script* out) {
++  out->is = false;
++  out->nwords = 0;
++  int fd = ::open(hpath, O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return 0;
++  ssize_t n = pread(fd, out->text, 512, 0);
++  close(fd);
++  if (n < 0) return 0;
++  if (n >= 4) {
++    uint32_t magic;
++    memcpy(&magic, out->text, 4);
++    if (magic == 0xfeedfacf || magic == 0xfeedface || magic == 0xbebafeca || magic == 0xbfbafeca) return 0;
++  }
++  if (n < 2 || out->text[0] != '#' || out->text[1] != '!') return kENOEXEC;
++  char* end = out->text + 2;
++  while (end < out->text + n && *end != '\n' && *end != '#') ++end;
++  if (end == out->text + n) return kENOEXEC;
++  *end = 0;
++  for (char* at = out->text + 2;;) {
++    while (*at == ' ' || *at == '\t') ++at;
++    if (!*at) break;
++    if (out->nwords == 64) return kENOEXEC;
++    out->words[out->nwords++] = at;
++    while (*at && *at != ' ' && *at != '\t') ++at;
++    if (*at) *at++ = 0;
++  }
++  if (!out->nwords) return kENOEXEC;
++  out->is = true;
++  return 0;
++}
++
++// Before the old image is given up: is `gpath` something that can run, and if it is a script, by what?
++int look_for_script(const char* hpath, Script* out) {
++  if (int e = read_script(hpath, out)) return e;
++  if (!out->is) return 0;
++  char interp[path::kMax];
++  if (int e = path::resolve(out->words[0], true, interp)) return e;
++  if (access(interp, X_OK) != 0) return d::err(errno);
++  Script nested;
++  if (int e = read_script(interp, &nested)) return e;
++  return nested.is ? kENOEXEC : 0;
++}
++
++// The interpreter's words, the script's path, and the script's own words without its name.
++char** script_argv(const Script& script, const char* gpath, char** argv) {
++  int n = 0;
++  while (argv[n]) ++n;
++  char** r = static_cast<char**>(calloc(script.nwords + n + 2, sizeof(char*)));
++  int k = 0;
++  for (int i = 0; i < script.nwords; ++i) r[k++] = strdup(script.words[i]);
++  r[k++] = strdup(gpath);
++  for (int i = 1; i < n; ++i) r[k++] = argv[i];
++  if (n) free(argv[0]);
++  free(argv);
++  return r;
++}
++
+ const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
+     {7, 0} /*SIGEMT*/, {10, SIGBUS}, {12, SIGSYS}, {16, SIGURG}, {17, SIGSTOP}, {18, SIGTSTP},
+     {19, SIGCONT}, {20, SIGCHLD}, {23, SIGIO}, {29, 0} /*SIGINFO*/, {30, SIGUSR1}, {31, SIGUSR2},
+@@ -626,12 +696,13 @@ void shed_under_pressure() {
+   if (now - last < 1000000000LL) return;
+   if (!last_ns.compare_exchange_strong(last, now)) return;
+ 
+-  long total_kb = 0, avail_kb = 0;
++  long total_kb = 0, avail_kb = 0, swap_free_kb = 0;
+   if (FILE* f = fopen("/proc/meminfo", "r")) {
+     char line[128];
+     while (fgets(line, sizeof line, f)) {
+       if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
+-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
++      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) continue;
++      if (sscanf(line, "SwapFree: %ld", &swap_free_kb) == 1) break;
+     }
+     fclose(f);
+   }
+@@ -640,8 +711,10 @@ void shed_under_pressure() {
+   if (pct < 0) pct = 0;
+   if (pct > 100) pct = 100;
+   g->mem_level = static_cast<int32_t>(pct);
+-  if (pct >= 12) return;
+-  const bool severe = pct < 6;
++  // With swap to spare (compressed memory on a small board) what is available now says little about what can be had.
++  const bool roomy = swap_free_kb * 4 > total_kb;
++  if (pct >= (roomy ? 6 : 12)) return;
++  const bool severe = pct < (roomy ? 3 : 6);
+ 
+   struct Victim {
+     int32_t pid;
+@@ -658,6 +731,7 @@ void shed_under_pressure() {
+       const std::string_view gp(p.path);
+       int tier;
+       if (gp.find(".appex/") != std::string_view::npos) {
++        if (gp.find("/Wallpaper") != std::string_view::npos && !severe) continue;  // the desktop's picture turns grey
+         if (is_webkit_helper(gp)) {
+           if (!severe) continue;
+           tier = 1;  // active WebKit helper: only shed under severe memory pressure
+@@ -784,6 +858,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+   const char* gpath = reinterpret_cast<const char*>(a[1]);
+   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
++  Script script;
++  if (int e = look_for_script(hpath, &script)) return trap::Sys::fail(e);
++  const char* const script_path = gpath;
++  if (script.is) gpath = script.words[0];
+ 
+   short flags = 0;
+   uint64_t fa = 0, pa = 0;
+@@ -889,6 +967,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+     }
+   }
+   char** argv = copy_strings(a[3]);
++  if (script.is) argv = script_argv(script, script_path, argv);
+   const char* added[18];
+   const int nadded = guest_env(gpath, added);
+   char** envp = copy_strings(a[4], added, nadded);
+@@ -1219,9 +1298,15 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
+   const char* gpath = reinterpret_cast<const char*>(a[0]);
+   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
++  Script script;
++  if (int e = look_for_script(hpath, &script)) return trap::Sys::fail(e);
++  char** argv = copy_strings(a[1]);
++  if (script.is) {
++    argv = script_argv(script, gpath, argv);
++    gpath = script.words[0];
++  }
+   char path_copy[1024];
+   snprintf(path_copy, sizeof path_copy, "%s", gpath);
+-  char** argv = copy_strings(a[1]);
+   const char* added[18];
+   const int nadded = guest_env(gpath, added);
+   char** envp = copy_strings(a[2], added, nadded);
+diff --git a/kernel/vm.cpp b/kernel/vm.cpp
+index 287a5cf..5953661 100644
+--- a/kernel/vm.cpp
++++ b/kernel/vm.cpp
+@@ -740,11 +740,11 @@ bool all_used(uint64_t addr, uint64_t len) {
+ //   offset 96: atomic uint64_t tail
+ //   offset 112: entries[] (16 bytes each: address, size, behavior, pad[3])
+ constexpr uint64_t kReclaimMaxBufferSize = 128ull << 20;
+-constexpr uint64_t kReclaimHeaderSize = 112;
++constexpr uint64_t kReclaimHeaderSize = 128;
+ constexpr uint64_t kReclaimEntrySize = 16;
+-constexpr uint64_t kReclaimHeadOff = 80;
+-constexpr uint64_t kReclaimBusyOff = 88;
+-constexpr uint64_t kReclaimTailOff = 96;
++constexpr uint64_t kReclaimHeadOff = 88;
++constexpr uint64_t kReclaimBusyOff = 96;
++constexpr uint64_t kReclaimTailOff = 104;
+ constexpr uint8_t kReclaimActionFree = 1;
+ constexpr uint8_t kReclaimActionDeallocate = 2;
+ constexpr int kReclaimResourceShortage = static_cast<int>((0x8u << 26) | (1u << 14) | 6u);
+@@ -843,17 +843,20 @@ int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
+   if (kr) return kr;
+   g_reclaim = {addr, bytes, len, max_len};
+   *addr_out = addr;
+-  *sampling_period_out = 10ull * commpage::kFrequency;
++  *sampling_period_out = commpage::absolute_time();  // macOS 27.2: a timestamp
+   return 0;
+ }
+ 
+-int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
++int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out) {
+   ReclaimGuard g;
+-  return reclaim_flush_locked(max_entries, bytes_reclaimed_out);
++  int kr = reclaim_flush_locked(max_entries, bytes_reclaimed_out);
++  if (!kr && timestamp_out) *timestamp_out = commpage::absolute_time();
++  return kr;
+ }
+ 
+-int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
++int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out) {
+   *bytes_reclaimed_out = 0;
++  if (timestamp_out) *timestamp_out = 0;
+   if (!new_len) return 4;  // KERN_INVALID_ARGUMENT
+   ReclaimGuard g;
+   if (!g_reclaim.addr) return 16;  // KERN_INVALID_TASK
+@@ -863,6 +866,7 @@ int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
+   int kr = reclaim_flush_locked(UINT32_MAX, bytes_reclaimed_out);
+   if (kr) return kr;
+   g_reclaim.len = new_len;
++  if (timestamp_out) *timestamp_out = commpage::absolute_time();
+   return 0;
+ }
+ 
+@@ -875,10 +879,11 @@ int reclaim_query(uint64_t* addr_out, uint64_t* size_out) {
+ 
+ // Accounting updates currently report 0 reclaimed bytes; actual reclamation is driven
+ // synchronously by explicit flush and resize calls.
+-int reclaim_update_accounting(uint64_t* bytes_reclaimed_out) {
++int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out) {
+   ReclaimGuard g;
+   if (!g_reclaim.addr) return 56;  // KERN_NOT_FOUND
+   *bytes_reclaimed_out = 0;
++  if (timestamp_out) *timestamp_out = commpage::absolute_time();
+   return 0;
+ }
+ 
+diff --git a/kernel/vm.h b/kernel/vm.h
+index 156124d..a099e4c 100644
+--- a/kernel/vm.h
++++ b/kernel/vm.h
+@@ -80,10 +80,10 @@ int deallocate(uint64_t addr, uint64_t size);
+ // mach_vm_reclaim_update_kernel_accounting_trap). Returns a kern_return_t / mach_error_t.
+ int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
+                      uint64_t* sampling_period_out);
+-int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out);
+-int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out);
++int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
++int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
+ int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
+-int reclaim_update_accounting(uint64_t* bytes_reclaimed_out);
++int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
+ void reset_reclaim_lock_after_fork();
+ 
+ // Writes n bytes over executable guest code and leaves the pages readable and executable.

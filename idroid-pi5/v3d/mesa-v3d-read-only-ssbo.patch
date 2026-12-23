@@ -1,0 +1,30 @@
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -177,7 +177,13 @@
+         BITSET_FOREACH_SET(i, v3d->ssbo[s].enabled_mask,
+                            PIPE_MAX_SHADER_BUFFERS) {
+                 struct pipe_shader_buffer *sb = &v3d->ssbo[s].sb[i];
+-                if (sb->buffer) {
++                if (sb->buffer && !info->writes_memory) {
++                        /* Only read here: jobs that read it too may stay open. Flushing them made every draw of an
++                         * application that keeps its arguments in one buffer a job of its own. */
++                        v3d_flush_jobs_writing_resource(v3d, sb->buffer,
++                                                        V3D_FLUSH_NOT_CURRENT_JOB,
++                                                        s == MESA_SHADER_COMPUTE);
++                } else if (sb->buffer) {
+                         v3d_flush_jobs_reading_resource(v3d, sb->buffer,
+                                                         V3D_FLUSH_NOT_CURRENT_JOB,
+                                                         s == MESA_SHADER_COMPUTE);
+@@ -1211,6 +1217,12 @@
+          */
+         for (int s = 0; s < MESA_SHADER_COMPUTE; s++) {
+                 unsigned i;
++                const struct v3d_uncompiled_shader *bound =
++                        s == MESA_SHADER_VERTEX ? v3d->prog.bind_vs :
++                        s == MESA_SHADER_GEOMETRY ? v3d->prog.bind_gs :
++                        s == MESA_SHADER_FRAGMENT ? v3d->prog.bind_fs : NULL;
++                if (!bound || !bound->base.ir.nir->info.writes_memory)
++                        continue;
+                 BITSET_FOREACH_SET(i, v3d->ssbo[s].enabled_mask,
+                                    PIPE_MAX_SHADER_BUFFERS) {
+                         v3d_job_add_write_resource(job,

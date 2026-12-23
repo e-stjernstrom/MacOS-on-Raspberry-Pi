@@ -22,9 +22,39 @@
 #define MG_REQ "/opt/idroid/root/private/tmp/malum-gpu.req"
 #define MG_REP "/opt/idroid/root/private/tmp/malum-gpu.rep"
 #define MG_FB "/opt/idroid/root/private/tmp/malum-gpu.fb"
-#define MG_FB_STRIDE (4096u * 4u) /* bytes per row of the shared frame */
+#define MG_FB_STRIDE (4096u * 8u) /* bytes per row of the shared frame */
 #define MG_FB_ROWS 2304u
 #define MG_FB_SIZE ((size_t)MG_FB_STRIDE * MG_FB_ROWS)
+/* After the shared frame, for the program that puts it on the HDMI screen: which part of it changed, and when */
+#define MG_SHOWN_MAGIC 0x4e574853u /* 'SHWN' */
+#define MG_SHOWN_RECTS 32u
+struct mg_shown {
+    uint32_t magic, live, pid; /* live: the frame is what macOS shows now */
+    uint32_t w, h, fmt;
+    uint32_t seq; /* the last frame's number; its rectangle is r[seq % MG_SHOWN_RECTS] */
+    uint32_t pad;
+    struct {
+        uint32_t seq, x, y, w, h;
+    } r[MG_SHOWN_RECTS];
+    /* The frame as it lies on the GPU: MG_GPU_BUFS shared buffers (dmabuf descriptors of process pid) used in turn.
+     * A reader that draws from them needs no pixels in this file, and those cost 20 ms a frame: they are only written
+     * while somebody has set want (CLOCK_MONOTONIC, seconds) within the last MG_WANT_SECONDS. */
+    uint32_t want, behind; /* behind: the pixels in the file are older than the frame shown */
+    uint32_t gpu_gen;      /* another number when the buffers are other ones; 0: none */
+    int32_t gpu_fd[3];
+    uint32_t gpu_stride, gpu_now, gpu_seq;
+    uint64_t gpu_mod;
+    /* A small copy of the frame for the web panel's quick mode, made by the GPU while want_small is recent (as want):
+     * MG_SMALL_W pixels wide, BGRX rows without gaps, in two places after this page used in turn. */
+    uint32_t want_small, small_w, small_h;
+    uint32_t small_seq; /* the gpu_seq it was made from; its place is small_now */
+    uint32_t small_now;
+};
+#define MG_SMALL_W 1280u
+#define MG_SMALL_BYTES ((size_t)MG_SMALL_W * MG_SMALL_W * 4u)
+#define MG_GPU_BUFS 3u
+#define MG_WANT_SECONDS 2u
+#define MG_FB_FILE (MG_FB_SIZE + 4096u + 2 * MG_SMALL_BYTES)
 #define MG_MAGIC 0x4d475055u /* 'MGPU' */
 
 enum {
@@ -34,10 +64,16 @@ enum {
     MG_DRAW = 4,
     MG_PRESENT = 5, /* finish the queued work, answer with the damage rectangle */
     MG_REPLY = 6,
+    MG_COMPUTE = 8,      /* struct mg_compute, then the bytes of each buffer; no reply */
+    MG_COMPUTE_INFO = 9, /* char[96] kernel name; reply: status 0 when it can run, draws = mask of written textures */
+    MG_COPY = 10,        /* struct mg_copy: texture to texture on the GPU */
     MG_TEX_RELEASE = 7, /* uint64_t texture ID, when MG_CAP_TEX_RELEASE was accepted */
 };
 
 #define MG_CAP_TEX_RELEASE (1u << 0)
+#define MG_CAP_COMPUTE (1u << 1)
+
+/* A sampler in 8 bytes, lowest first: 1 when set, address s, t, r, min, mag, mip filter, normalized (Metal's numbers). */
 
 struct mg_hdr {
     uint32_t magic, type, len, seq;
@@ -72,8 +108,25 @@ struct mg_draw {
     uint32_t ft_kind[32]; /* 0 none, 1 a render target the daemon has, 2 a texture sent with MG_TEX */
     uint64_t ft_id[32];
     uint64_t rt_id; /* the render target the draw is for */
+    uint64_t fs_samp[16];
     uint32_t ib_len;
     uint32_t pad;
+};
+
+struct mg_compute {
+    char name[96];
+    uint32_t grid[3], tg[3];
+    uint32_t threads[3]; /* zeros: whole groups */
+    uint32_t tgmem;
+    uint32_t buf_len[16];
+    uint32_t tex_w[16], tex_h[16], tex_fmt[16]; /* w == 0: nothing bound */
+    uint64_t tex_id[16];
+    uint64_t samp[16];
+};
+
+struct mg_copy {
+    uint64_t src, dst;
+    uint32_t sx, sy, w, h, dx, dy;
 };
 
 struct mg_present {

@@ -41,26 +41,39 @@ os.chmod(lw, 0o644)
 print("AutoLogin enabled for 'darwin'")
 PYEOF
 
-echo "=== [2/4] Disabling leaking QuickLook & crash-looping audiomxd daemons ==="
-for rel in \
-  "System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent" \
-  "System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService" \
-  "System/Library/Frameworks/QuickLook.framework/Versions/A/Resources/quicklookd.app/Contents/MacOS/quicklookd" \
-  "System/Library/PrivateFrameworks/DoNotDisturbServer.framework/Support/donotdisturbd" \
-  "System/Library/Frameworks/FileProvider.framework/Support/fileproviderd" \
-  "System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted" \
-  "System/Library/PrivateFrameworks/CalendarDaemon.framework/Support/calaccessd" \
-  "System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent" \
-  "usr/libexec/duetexpertd" \
-  "usr/libexec/studentd" \
-  "usr/libexec/wifip2pd" \
-  "usr/libexec/audiomxd"
-do
-  if [ -f "$ROOT/$rel" ]; then
-    chmod 000 "$ROOT/$rel"
-    echo "  Disabled /$rel"
-  fi
-done
+echo "=== [2/4] Taking unneeded services out of launchd's list ==="
+# A program made unrunnable (chmod 000) whose job stays in the list makes every caller wait for ever: Finder drew no icons
+# because of that. So a job that is not wanted leaves the list, in both places launchd reads.
+python3 - "$ROOT" << 'PYEOF'
+import os, plistlib, sys
+root = sys.argv[1]
+RUN = ("System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent",
+       "System/Library/Frameworks/QuickLook.framework/Versions/A/Resources/quicklookd.app/Contents/MacOS/quicklookd",
+       "System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService",
+       "System/Library/Frameworks/FileProvider.framework/Support/fileproviderd",
+       "System/Library/PrivateFrameworks/DoNotDisturbServer.framework/Support/donotdisturbd")
+for r in RUN:  # an earlier version of this script switched these off
+    f = os.path.join(root, r)
+    if os.path.isfile(f): os.chmod(f, 0o755)
+DROP = ("com.apple.wifi.WiFiAgent", "com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
+        "com.apple.calaccessd", "com.apple.mediaremoted", "com.apple.siriactionsd", "com.apple.audiomxd")
+p = os.path.join(root, "System/Library/xpc/launchd.plist")
+d = plistlib.load(open(p, "rb")); jobs = d["LaunchDaemons"]
+gone = [k for k, j in jobs.items() if j.get("Label") in DROP]
+if gone:
+    for k in gone: del jobs[k]
+    mode = os.stat(p).st_mode & 0o7777
+    with open(p + ".new", "wb") as f: plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+    os.chmod(p + ".new", mode); os.replace(p + ".new", p)
+moved = 0
+for folder in ("LaunchAgents", "LaunchDaemons"):
+    base = os.path.join(root, "System/Library", folder); off = base + ".off"; os.makedirs(off, exist_ok=True)
+    for n in os.listdir(base):
+        try: label = plistlib.load(open(os.path.join(base, n), "rb")).get("Label")
+        except Exception: continue
+        if label in DROP: os.replace(os.path.join(base, n), os.path.join(off, n)); moved += 1
+print(f"  {len(gone)} jobs left the list, {moved} files moved aside, {len(jobs)} jobs stay")
+PYEOF
 
 echo "=== [3/4] Enabling Reduce Transparency + Reduce Motion (faster on llvmpipe) ==="
 python3 - "$ROOT" << 'PYEOF'

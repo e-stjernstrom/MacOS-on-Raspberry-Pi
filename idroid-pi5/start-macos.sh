@@ -7,8 +7,14 @@ set -euo pipefail
 #                        WindowServer/apps requiring shaderInt64 & 196K bindless descriptors.
 #   v3d                - Experimental full WindowServer on hardware V3D 7.1.7 via malum_gpud.
 #   llvmpipe           - CPU-only reims-graphics (llvmpipe).
-GPU_MODE="${GPU_MODE:-hybrid}"
+# Both come from /boot/firmware/idroid.txt; an editor on Windows may leave a CR at the end.
+REFRESH="${REFRESH:-60}"; REFRESH="${REFRESH%$'\r'}"  # pictures a second macOS aims for
+[[ "$REFRESH" =~ ^(30|60)$ ]] || REFRESH=60
+GPU_MODE="${GPU_MODE:-hybrid}"; GPU_MODE="${GPU_MODE%$'\r'}"
+SCREEN="${SCREEN:-2560x1440@220}"; SCREEN="${SCREEN%$'\r'}"
+[[ "$SCREEN" =~ ^[0-9]{3,4}x[0-9]{3,4}(@[0-9]{3})?$ ]] || { echo "bad SCREEN '$SCREEN', using 1920x1080@160"; SCREEN=1920x1080@160; }
 
+pkill -f 'bash -c.*malum_gpud' 2>/dev/null || true  # its restart loop first
 for p in /proc/[0-9]*; do
   exe=$(readlink -f "$p/exe" 2>/dev/null || true)
   case "$exe" in
@@ -21,7 +27,7 @@ if [ -f /opt/idroid/web-panel.pid ]; then
   kill -9 "$(cat /opt/idroid/web-panel.pid)" 2>/dev/null || true
   rm -f /opt/idroid/web-panel.pid
 fi
-rm -f /tmp/idroid-gpu.sock /opt/idroid/root/private/tmp/malum-gpu.*
+rm -f /opt/idroid/ikernel.reboot /tmp/idroid-gpu.sock /opt/idroid/root/private/tmp/malum-gpu.*
 sleep 1
 
 mkdir -p "/opt/idroid/root/System/Library/Desktop Pictures/Solid Colors"
@@ -31,6 +37,150 @@ p = "/opt/idroid/root/System/Library/Desktop Pictures/Solid Colors/Solid Gray Da
 Image.new("RGB", (64, 64), (30, 40, 60)).save(p)
 PYEOF
 
+# Memory. macOS's own pages compress to about a fifth, so 4 GB more of compressed memory cost some 800 MB when full, and
+# nearly nothing has to go to the swap file on the card, which is what made everything wait.
+if [ -e /sys/class/zram-control/hot_add ] && [ ! -e /dev/zram1 ]; then
+  if n=$(cat /sys/class/zram-control/hot_add) && echo lz4 > /sys/block/zram$n/comp_algorithm && echo 4G > /sys/block/zram$n/disksize; then
+    mkswap /dev/zram$n >/dev/null && swapon -p 90 /dev/zram$n && echo "memory: zram$n added" || echo "memory: no more compressed memory"
+  fi
+fi
+echo 150 > /proc/sys/vm/swappiness; echo 0 > /proc/sys/vm/page-cluster; echo 60 > /proc/sys/vm/watermark_scale_factor
+# What macOS's programs share lives in files; in memory instead of on the card. They are of no use after a stop.
+SHM=/opt/idroid/.ikernel-shm; mkdir -p $SHM
+if ! mountpoint -q $SHM; then rm -rf "${SHM:?}"/*; mount -t tmpfs -o size=3G,mode=755 idroid-shm $SHM || echo "memory: shared files stay on the card"; fi
+
+# macOS gets the Pi's network address; Wi-Fi may still be connecting, so wait for it a little
+python3 /opt/idroid/set-network.py /opt/idroid/root 20 || true
+
+# The Apple menu and the program's menus are drawn by MenuBarAgent, which launchd starts only with this switch on
+# (iDroid's preparation turns it off). MENU_AGENT=0 in idroid.txt: off again.
+MENU_AGENT="${MENU_AGENT:-1}"; MENU_AGENT="${MENU_AGENT%$'\r'}"
+python3 - "$MENU_AGENT" << "PYEOF" || true
+import os, plistlib, sys
+p = "/opt/idroid/root/Library/Preferences/FeatureFlags/Domain/MenuBar.plist"
+want = {"MenuBarQFA": {"Enabled": sys.argv[1] != "0"}}
+try:
+    have = plistlib.load(open(p, "rb"))
+except Exception:
+    have = None
+if have != want:
+    with open(p + ".new", "wb") as f:
+        plistlib.dump(want, f)
+    os.chmod(p + ".new", 0o644)
+    os.replace(p + ".new", p)
+PYEOF
+
+R=/opt/idroid/root
+# Programs that were made unrunnable (mode 000) but kept their entry in launchd's list: whoever asks one of them waits for
+# ever, Finder's icon thread for one. What Finder needs runs again; the others leave the list, so asking fails at once.
+python3 - $R << 'PYEOF' || echo "services: the list could not be changed"
+import os, plistlib, shutil, sys
+root = sys.argv[1]
+RUN = ("System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent",
+       "System/Library/Frameworks/QuickLook.framework/Versions/A/Resources/quicklookd.app/Contents/MacOS/quicklookd",
+       "System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService",
+       "System/Library/Frameworks/FileProvider.framework/Support/fileproviderd",
+       "System/Library/PrivateFrameworks/DoNotDisturbServer.framework/Support/donotdisturbd")
+for r in RUN:
+    f = os.path.join(root, r)
+    if os.path.isfile(f): os.chmod(f, 0o755)
+DROP = ("com.apple.wifi.WiFiAgent", "com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
+        "com.apple.calaccessd", "com.apple.mediaremoted", "com.apple.siriactionsd", "dev.idroid.front",
+        # (not com.apple.BTServer.cloudpairing: the sound program audiomxd asks for it without a pause when it is missing)
+        # some 30 MB each for things this machine has not: Game Center (its sign-in page also covers the board of Chess),
+        # hearing aids, ultra-wideband, places, statistics, Siri's language models
+        "com.apple.gamed", "com.apple.gamesaved", "com.apple.GameOverlayUI", "com.apple.accessibility.heard", "com.apple.milod",
+        "com.apple.jetpackassetd", "com.apple.nearbyd", "com.apple.intelligentroutingd", "com.apple.inputanalyticsd",
+        "com.apple.audioanalyticsd", "com.apple.rtcreportingd", "com.apple.adid",
+        "com.apple.naturallanguaged", "com.apple.liveactivitiesd")
+p = os.path.join(root, "System/Library/xpc/launchd.plist")
+d = plistlib.load(open(p, "rb")); jobs = d["LaunchDaemons"]
+gone = [k for k, j in jobs.items() if j.get("Label") in DROP]
+for k in gone: del jobs[k]
+# Jobs that were left out although others ask for them again and again: coreauthd asks for biometrickitd without a pause
+BACK = {"LaunchDaemons": ("com.apple.biometrickitd",)}
+back = 0
+for folder, labels in BACK.items():
+    for l in labels:
+        k = f"/System/Library/{folder}/{l}.plist"; o = os.path.join(root, f"System/Library/{folder}.orig/{l}.plist")
+        if k in jobs or not os.path.isfile(o): continue
+        jobs[k] = plistlib.load(open(o, "rb")); shutil.copy(o, root + k); back += 1
+# After login no program is the active one, and the menu bar shows only when one is: Finder is made active once.
+k = "/System/Library/LaunchAgents/dev.idroid.activate.plist"
+job = {"Label": "dev.idroid.activate", "RunAtLoad": True, "LimitLoadToSessionType": "Aqua", "ProgramArguments": ["/bin/sh", "-c",
+       "i=0; while [ $i -lt 60 ]; do i=$((i+1)); if /usr/bin/lsappinfo list | /usr/bin/grep -q com.apple.finder; then /usr/bin/open -b com.apple.finder && exit 0; fi; sleep 1; done"]}
+if jobs.get(k) != job:
+    jobs[k] = job; back += 1
+    with open(root + k, "wb") as f: plistlib.dump(job, f)
+    os.chmod(root + k, 0o644)
+if back: print("services:", back, "came back or are new")
+if gone or back:
+    mode = os.stat(p).st_mode & 0o7777
+    with open(p + ".new", "wb") as f: plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+    os.chmod(p + ".new", mode); os.replace(p + ".new", p)
+# launchd also takes jobs from the folders themselves: the files of the dropped ones move aside
+moved = 0
+for folder in ("LaunchAgents", "LaunchDaemons"):
+    base = os.path.join(root, "System/Library", folder); off = base + ".off"; os.makedirs(off, exist_ok=True)
+    for n in os.listdir(base):
+        try: label = plistlib.load(open(os.path.join(base, n), "rb")).get("Label")
+        except Exception: continue
+        if label in DROP: os.replace(os.path.join(base, n), os.path.join(off, n)); moved += 1
+    for n in os.listdir(off):  # and back when it is not to be dropped any more
+        try: label = plistlib.load(open(os.path.join(off, n), "rb")).get("Label")
+        except Exception: continue
+        if label not in DROP: os.replace(os.path.join(off, n), os.path.join(base, n)); print("services: back again:", label)
+# Siri's word index: without this helper the menu bar program and loginwindow wait for its answer for ever, so it stays
+x = os.path.join(root, "System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices")
+if os.path.isdir(x + ".off/SetStoreUpdateService.xpc") and not os.path.exists(x + "/SetStoreUpdateService.xpc"):
+    os.makedirs(x, exist_ok=True); os.replace(x + ".off/SetStoreUpdateService.xpc", x + "/SetStoreUpdateService.xpc"); print("services: word index back")
+for f in ("System/Library/LaunchAgents/dev.idroid.front.plist", "private/var/idroid-front.sh"):  # of an earlier version
+    if os.path.exists(os.path.join(root, f)): os.remove(os.path.join(root, f))
+print("services:", len(gone), "left the list,", moved, "files moved aside,", len(jobs), "stay")
+PYEOF
+
+# New Finder windows open the home folder: "Recents" asks the search index, which is off here, and never ends loading.
+python3 - $R << 'PYEOF' || echo "finder: the setting could not be changed"
+import os, plistlib, sys
+for u in os.listdir(sys.argv[1] + "/Users"):
+    h = f"{sys.argv[1]}/Users/{u}/Library/Preferences"; p = h + "/com.apple.finder.plist"
+    if u == "Shared" or not os.path.isdir(h): continue
+    try: d = plistlib.load(open(p, "rb"))
+    except FileNotFoundError: d = {}
+    if "NewWindowTarget" in d: continue
+    d["NewWindowTarget"] = "PfHm"; d["NewWindowTargetPath"] = f"file:///Users/{u}/"; st = os.stat(h)
+    with open(p + ".new", "wb") as f: plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+    os.chown(p + ".new", st.st_uid, st.st_gid); os.chmod(p + ".new", 0o600); os.replace(p + ".new", p); print("finder: new windows open home for", u)
+PYEOF
+
+# v3d needs the Pi's GPU and three files; without them the desktop is drawn by the CPU as in hybrid.
+LIB=/opt/idroid/root/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib
+if [ "$GPU_MODE" = "v3d" ]; then
+  for f in /opt/idroid/malum_gpud /opt/idroid/quartzcore.manifest /dev/dri/renderD128 "$LIB"; do
+    [ -e "$f" ] || { echo "v3d: $f is missing, using hybrid"; GPU_MODE=hybrid; }
+  done
+fi
+if [ "$GPU_MODE" = "v3d" ]; then
+  mkdir -p /opt/idroid/shader-cache
+  : > /opt/idroid/malum_gpud.log
+  # for finding drawing mistakes: with this file there, what macOS draws is kept for replaying
+  if [ -e /opt/idroid/record ]; then export MALUM_RECORD=/opt/idroid/stream.bin; fi
+  # started before macOS, so that its shaders are ready early; started again if it ever stops
+  MESA_SHADER_CACHE_DIR=/opt/idroid/shader-cache setsid bash -c '
+    for n in 1 2 3 4 5; do /opt/idroid/malum_gpud "$0" /opt/idroid/quartzcore.manifest; echo "malum_gpud ended ($?), start $n"; sleep 1; done
+  ' "$LIB" </dev/null >>/opt/idroid/malum_gpud.log 2>&1 &
+  # adds the shaders macOS makes later (a new window, a menu) to the list malum_gpud draws with
+  pkill -f learn-shaders.py || true
+  setsid python3 /opt/idroid/learn-shaders.py /opt/idroid/root/private/tmp/malum_shaders /opt/idroid/shader-constants.json \
+    /opt/idroid/quartzcore.manifest </dev/null >/opt/idroid/learn-shaders.log 2>&1 &
+  sleep 3
+  if ! grep -q "^listening" /opt/idroid/malum_gpud.log; then
+    echo "v3d: the GPU program did not start (see malum_gpud.log), using hybrid"
+    pkill -f "malum_gpud" || true
+    GPU_MODE=hybrid
+  fi
+fi
+
 if [ "$GPU_MODE" = "v3d" ]; then
   setsid python3 /opt/idroid/mac-web-panel.py \
     --panel-host 127.0.0.1 --panel-port 27042 \
@@ -38,22 +188,28 @@ if [ "$GPU_MODE" = "v3d" ]; then
     </dev/null >/opt/idroid/web-panel.log 2>&1 &
   echo $! > /opt/idroid/web-panel.pid
 
+  # Folder icons are coloured by a program that needs a complete Metal, which V3D's plug-in is not: without one they stay
+  # empty. That one program gets the software renderer; macOS keeps the icons it made.
+  ICONS=()
+  if [ "${ICON_METAL:-0}" = 1 ] && [ -x /opt/idroid/gpu/bin/gpu-host ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
+    LP_NUM_THREADS=2 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json setsid nice -n 5 /opt/idroid/gpu/bin/gpu-host --surface-ram 64 \
+      /tmp/idroid-gpu.sock </dev/null >/opt/idroid/gpu-host.log 2>&1 &
+    echo $! > /opt/idroid/gpu-host.pid
+    for i in $(seq 1 20); do [ -S /tmp/idroid-gpu.sock ] && break; sleep 0.5; done
+    if [ -S /tmp/idroid-gpu.sock ]; then ICONS=(--gpu /tmp/idroid-gpu.sock --gpu-only iconservicesagent); else echo "icons: no software renderer, folders stay without"; fi
+  fi
+
   setsid /usr/local/bin/ikernel \
     --root /opt/idroid/root \
     --v3d \
-    --panel 1280x800 \
+    ${ICONS[@]+"${ICONS[@]}"} \
+    --panel "$SCREEN" \
     --panel-port 27042 \
-    --refresh 30 \
+    --refresh "$REFRESH" \
     /sbin/launchd \
     </dev/null >/opt/idroid/ikernel.log 2>&1 &
   echo $! > /opt/idroid/ikernel.pid
-
-  sleep 3
-  LIB=/opt/idroid/root/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib
-  setsid /opt/idroid/malum_gpud "$LIB" /opt/idroid/quartzcore.manifest \
-    </dev/null >/opt/idroid/malum_gpud.log 2>&1 &
-  echo $! > /opt/idroid/malum_gpud.pid
-  echo "Started full experimental V3D mode (malum_gpud + ikernel --v3d, 1280x800)"
+  echo "Started GPU_MODE=v3d ($SCREEN, desktop on the Pi's GPU)"
 else
   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json setsid /opt/idroid/gpu/bin/gpu-host --surface-ram 512 /tmp/idroid-gpu.sock \
     </dev/null >/opt/idroid/gpu-host.log 2>&1 &
@@ -79,11 +235,11 @@ else
     --root /opt/idroid/root \
     --gpu /tmp/idroid-gpu.sock \
     $V3D_FLAG \
-    --panel 1024x640 \
+    --panel "$SCREEN" \
     --panel-port 27042 \
     --refresh 30 \
     /sbin/launchd \
     </dev/null >/opt/idroid/ikernel.log 2>&1 &
   echo $! > /opt/idroid/ikernel.pid
-  echo "Started GPU_MODE=$GPU_MODE (1024x640, hardware V3D + CPU llvmpipe fallback)"
+  echo "Started GPU_MODE=$GPU_MODE ($SCREEN, hardware V3D + CPU llvmpipe fallback)"
 fi

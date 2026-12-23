@@ -2,12 +2,15 @@
 import argparse
 import io
 import json
+import mmap
+import os
 import socket
 import struct
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 
 FRAME = 0x42464449
@@ -70,6 +73,7 @@ HTML_PAGE = """<!doctype html>
     <button onclick="combo([0xE3, 0x14])">Quit App (⌘Q)</button>
     <button onclick="combo([0xE3, 0x1A])">Close Window (⌘W)</button>
     <button onclick="combo([0xE3, 0x2B])">Switch App (⌘Tab)</button>
+    <button id="mode" onclick="setMode(!quick)"></button>
     <span id="meta" class="meta">Connecting...</span>
   </div>
   <div class="stage">
@@ -90,6 +94,14 @@ function post(path, body) {
 }
 
 // --- Zero-lag frame loop (~20-25 FPS) ---
+// 清晰: the whole 2K picture. 流畅: half its width and height, made by the GPU, several times as often.
+let quick = localStorage.getItem('quick') === '1', shownFrame = '';
+function setMode(q) {
+  quick = q; shownFrame = '';
+  localStorage.setItem('quick', q ? '1' : '0');
+  document.getElementById('mode').textContent = q ? '画面：流畅（720p）' : '画面：清晰（2K）';
+}
+setMode(quick);
 let frameBusy = false;
 async function pullFrame() {
   if (frameBusy) return;
@@ -97,8 +109,9 @@ async function pullFrame() {
   const ac = new AbortController();
   const tid = setTimeout(() => ac.abort(), 2500);
   try {
-    const r = await fetch('/frame.jpg?t=' + Date.now(), {cache: 'no-store', signal: ac.signal});
-    if (r.ok) {
+    const r = await fetch(`/frame.jpg?q=${quick ? 1 : 0}&have=${shownFrame}&t=${Date.now()}`, {cache: 'no-store', signal: ac.signal});
+    if (r.status === 200) {
+      shownFrame = r.headers.get('X-Frame') || '';
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
       const prev = img.dataset.objUrl;
@@ -109,7 +122,7 @@ async function pullFrame() {
   } catch (_) {} finally {
     clearTimeout(tid);
     frameBusy = false;
-    setTimeout(pullFrame, 65);
+    setTimeout(pullFrame, quick ? 5 : 65);
   }
 }
 pullFrame();
@@ -253,9 +266,150 @@ class PanelBridge:
         self.width = 1280
         self.height = 800
         self.frames = 0
-        self.jpeg = None
-        self.last_encode = 0.0
+        self.jpeg = {}
+        self.fb = self.fb_ino = self.fb_seq = None
+        self.base = self.pointer = self.place = None
+        self.moves = 0
+        self.encoded = {}
+        self.small = self.small_seq = None
+        self.encoding = threading.Lock()
+        self.wanted = 0.0     # until when somebody looks at the page
+        self.told = None      # (connection, whether it sends pictures)
+        self.fresh = threading.Condition(self.lock)
+        threading.Thread(target=self._rest, daemon=True).start()
         threading.Thread(target=self._run, daemon=True).start()
+
+    def _pictures(self, on):
+        """Pictures cost macOS time, so they are asked for only while somebody looks."""
+        s = self.sock
+        if s is not None and self.told != (s, on):
+            self.told = (s, on)
+            self.send_raw(struct.pack("<5I", 0x504E4449, 0 if on else 2, 0, 0, 0))
+            return True
+        return False
+
+    def _rest(self):
+        while True:
+            time.sleep(0.5)
+            if time.monotonic() > self.wanted and self.base is not None:
+                self._pictures(False)
+
+    SHARED = "/opt/idroid/root/private/tmp/malum-gpu.fb"  # malum_gpu_proto.h: the picture, then struct mg_shown
+    ROW, ROWS = 32768, 2304
+    WANT = 32 + 32 * 20  # mg_shown.want
+
+    def mapped(self):
+        size = self.ROW * self.ROWS
+        st = os.stat(self.SHARED)
+        if st.st_size < size + 4096:
+            return False
+        if self.fb is None or self.fb_ino != st.st_ino:
+            fd = os.open(self.SHARED, os.O_RDWR)
+            try:
+                self.fb, self.fb_ino = mmap.mmap(fd, st.st_size), st.st_ino
+            finally:
+                os.close(fd)
+        return True
+
+    SEQ = 32 + 32 * 20 + 32      # mg_shown.gpu_seq
+    SMALL = 32 + 32 * 20 + 48    # mg_shown.want_small, small_w, small_h, small_seq, small_now
+    SMALL_BYTES = 1280 * 1280 * 4
+
+    def quick(self):
+        """The small picture the GPU makes in v3d mode; False where there is none."""
+        size = self.ROW * self.ROWS
+        try:
+            if not self.mapped() or len(self.fb) < size + 4096 + 2 * self.SMALL_BYTES:
+                return False
+            live, pid = struct.unpack("<2I", self.fb[size + 4:size + 12])
+            if not live or not os.path.exists("/proc/%d" % pid):
+                return False
+            at = size + self.SMALL
+            self.fb[at:at + 4] = struct.pack("<I", int(time.monotonic()) + 1)
+            for _ in range(20):
+                w, h, seq, now = struct.unpack("<4I", self.fb[at + 4:at + 20])
+                if seq and seq == struct.unpack("<I", self.fb[size + self.SEQ:size + self.SEQ + 4])[0]:
+                    break
+                if seq and (self.fb_ino, seq) != self.small_seq:
+                    break
+                time.sleep(0.005)
+            if not seq or not 0 < w <= 1280 or not 0 < h <= 1280 or now > 1:
+                return False
+            if self.small_seq != (self.fb_ino, seq):
+                a = size + 4096 + now * self.SMALL_BYTES
+                im = Image.frombuffer("RGB", (w, h), memoryview(self.fb)[a:a + w * h * 4], "raw", "BGRX", w * 4, 1).copy()
+                full = struct.unpack("<2I", self.fb[size + 12:size + 20])
+                with self.lock:
+                    self.small = im
+                    self.width, self.height = full
+                    self.frames += 1
+                self.small_seq = (self.fb_ino, seq)
+            return True
+        except OSError:
+            return False
+
+    def shared(self):
+        """In v3d mode the picture is read where the GPU program leaves it, at no cost to macOS."""
+        size = self.ROW * self.ROWS
+        try:
+            if not self.mapped():
+                return False
+            # the pixels are written only while somebody asks for them, and may be a moment behind
+            self.fb[size + self.WANT:size + self.WANT + 4] = struct.pack("<I", int(time.monotonic()) + 1)
+            for _ in range(40):
+                if not struct.unpack("<I", self.fb[size + self.WANT + 4:size + self.WANT + 8])[0]:
+                    break
+                time.sleep(0.01)
+            magic, live, pid, w, h, fmt, seq = struct.unpack("<7I", self.fb[size:size + 28])
+            if magic != 0x4E574853 or not live or not 0 < w <= 4096 or not 0 < h <= self.ROWS or not os.path.exists("/proc/%d" % pid):
+                return False
+        except OSError:
+            return False
+        if self.fb_seq != (self.fb_ino, seq):
+            im = Image.frombuffer("RGB", (w, h), memoryview(self.fb)[:self.ROW * h], "raw", "BGRX", self.ROW, 1).copy()
+            with self.lock:
+                self.width, self.height, self.base = w, h, im
+                self.frames += 1
+            self.fb_seq = (self.fb_ino, seq)
+        return True
+
+    def picture(self, small=False):
+        with self.encoding:
+            if small and self.quick():
+                self._pictures(False)
+                return self.encode(True)
+            if self.shared():
+                self._pictures(False)
+                return self.encode(small)
+        self.wanted = time.monotonic() + 5
+        with self.lock:
+            before = self.frames
+        if self._pictures(True):
+            with self.fresh:
+                self.fresh.wait_for(lambda: self.frames != before, timeout=2)
+        with self.encoding:
+            return self.encode(small)
+
+    def encode(self, small=False):
+        with self.lock:
+            now, im, ptr, place = (self.frames, self.moves), self.base, self.pointer, self.place
+            full, half = (self.width, self.height), self.small
+        if small:
+            im = half if half is not None else im and im.resize((1280, max(1, im.height * 1280 // im.width)))
+        if im is None:
+            return None
+        if now != self.encoded.get(small):
+            if small and place and full[0]:
+                k = im.width / full[0]
+                place = (round(place[0] * k), round(place[1] * k), max(1, round(place[2] * k)), max(1, round(place[3] * k)))
+            if ptr and place and place[2] and place[3]:
+                im = im.copy()
+                p = ptr if ptr.size == place[2:] else ptr.resize(place[2:])
+                im.paste(p, place[:2], p)
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=70 if small else 75)
+            self.jpeg[small], self.encoded[small] = out.getvalue(), now
+        return self.jpeg[small], "%d.%d" % now
 
     def _run(self):
         while True:
@@ -267,24 +421,27 @@ class PanelBridge:
                 with self.lock:
                     self.sock = s
                     self.connected = True
+                self.send_raw(struct.pack("<5I", 0x55434449, 1, 0, 0, 0))  # the mouse pointer too
                 while True:
                     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
                     if magic == FRAME:
                         rgba = recv_exact(s, a * b * 4)
-                        now = time.monotonic()
-                        if now - self.last_encode >= 0.04 or self.jpeg is None:
-                            im = Image.frombytes("RGBA", (a, b), rgba).convert("RGB")
-                            out = io.BytesIO()
-                            im.save(out, format="JPEG", quality=75)
-                            jpg = out.getvalue()
-                            self.last_encode = now
-                            with self.lock:
-                                self.width, self.height = a, b
-                                self.jpeg = jpg
-                                self.frames += 1
-                        else:
-                            with self.lock:
-                                self.frames += 1
+                        im = Image.frombuffer("RGBA", (a, b), rgba, "raw", "RGBA", 0, 1).convert("RGB")
+                        with self.fresh:
+                            self.width, self.height = a, b
+                            self.base = im
+                            self.frames += 1
+                            self.fresh.notify_all()
+                    elif magic == 0x42434449:
+                        # its colours are already multiplied by its opacity ("RGBa")
+                        im = Image.frombytes("RGBa", (a, b), recv_exact(s, a * b * 4)).convert("RGBA")
+                        with self.lock:
+                            self.pointer, self.moves = im, self.moves + 1
+                    elif magic == 0x50434449:
+                        x, y = struct.unpack("<hh", struct.pack("<I", a))
+                        with self.lock:
+                            self.place = (x, y, b & 0xffff, b >> 16) if c >> 31 else None
+                            self.moves += 1
                     elif magic == POWER:
                         with self.lock:
                             self.power = bool(a)
@@ -312,33 +469,23 @@ class PanelBridge:
     def _touch(self, phase, x, y, finger=0):
         return self.send_raw(struct.pack("<IIIff", TOUCH, finger, phase, float(x), float(y)))
 
+    # A real mouse, not touches: macOS works through each touch as a gesture, and many of them freeze its desktop.
+    def _pointer(self, buttons, dx=0.0, dy=0.0):
+        self.send_raw(struct.pack("<IIIff", 0x54504449, buttons, 0, float(dx), float(dy)))
+
     def mouse_move(self, dx, dy):
-        # Use phase=3 (cancel) at end so it NEVER triggers a tap-click
-        with self.lock:
-            w, h = max(self.width, 1), max(self.height, 1)
-        nx = max(0.0, min(1.0, 0.5 + (dx * 0.75) / w))
-        ny = max(0.0, min(1.0, 0.5 + (dy * 0.75) / h))
         with self.input_lock:
-            self._touch(0, 0.5, 0.5, 0)
-            self._touch(1, nx, ny, 0)
-            self._touch(3, nx, ny, 0)
+            self._pointer(0, dx * 0.75, dy * 0.75)
 
     def mouse_click(self, button=1):
         with self.input_lock:
-            if button == 2:
-                self._touch(0, 0.5, 0.5, 0)
-                self._touch(0, 0.5, 0.5, 1)
-                time.sleep(0.02)
-                self._touch(2, 0.5, 0.5, 1)
-                self._touch(2, 0.5, 0.5, 0)
-            else:
-                self._touch(0, 0.5, 0.5, 0)
-                time.sleep(0.02)
-                self._touch(2, 0.5, 0.5, 0)
+            self._pointer(2 if button == 2 else 1)
+            time.sleep(0.03)
+            self._pointer(0)
 
     def wheel(self, dy):
         with self.input_lock:
-            self.send_raw(struct.pack("<If", WHEEL, float(dy)))
+            self.send_raw(struct.pack("<IffII", WHEEL, float(dy), 0.0, 0, 0))
 
     def hid_key(self, usage, down):
         with self.input_lock:
@@ -388,14 +535,27 @@ def make_handler(bridge):
                 self.end_headers()
                 self.wfile.write(payload)
             elif self.path.startswith("/frame.jpg"):
-                with bridge.lock:
-                    jpg = bridge.jpeg
-                if not jpg:
+                ask = parse_qs(urlsplit(self.path).query)
+                small, have = ask.get("q") == ["1"], ask.get("have", [""])[0]
+                end = time.monotonic() + 0.4
+                while True:  # a picture the page has already is not sent again
+                    got = bridge.picture(small)
+                    if not got or got[1] != have or time.monotonic() > end:
+                        break
+                    time.sleep(0.01)
+                if not got:
                     self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "no frame yet")
+                    return
+                jpg, number = got
+                if number == have:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame", number)
                 self.send_header("Content-Length", str(len(jpg)))
                 self.end_headers()
                 self.wfile.write(jpg)

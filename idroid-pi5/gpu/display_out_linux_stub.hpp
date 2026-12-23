@@ -8,6 +8,7 @@
 // mac-web-panel.py and hdmi-panel (no Android AHardwareBuffer/AImageReader needed).
 class DisplayOut {
  public:
+  void hide() {}  // no window of ours to hide
   explicit DisplayOut(void (*)(const char*, ...)) {}
   bool start(uint32_t, uint32_t, const std::string&) { return false; }
   void* window() const { return nullptr; }

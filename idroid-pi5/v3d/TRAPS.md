@@ -139,6 +139,28 @@ Scope: any V3D 7.1 board with Mesa's Gallium driver, unless a line says otherwis
 - **`PACGA` traps on a Cortex-A76 (Armv8.0 to 8.2 boards).** macOS signs data with it in hot paths, and each one went through a signal handler. `start-macos.sh`
   replaces 733 places in the shared cache by a plain `EOR` (`PLAIN_CHECKS`). This weakens a check of macOS against memory
   corruption a little. `PLAIN_CHECKS=0` in `idroid.txt` turns it off.
-- **An application's own shaders do not run yet.** The plug-in drops the library an application passes and answers with built-in shaders, so
+- **An application's own shaders do not run through `malum_gpud`** (they do through `gpu-host`, see the next part). The plug-in drops the library an application passes and answers with built-in shaders, so
   the 3D showcase and the 50 passes above only prove the way to the hardware, not that any application can draw.
 
+## Applications' own Metal, web pages, and coming back after a crash (24 December, third part)
+
+- **A program that is not on the `app-metal` list has no Metal device at all.** Some do not check: Weather reads a null pointer in the VFX
+  framework at its start. Use `all`.
+- **Web pages stay white, WebContent ends with an illegal instruction.** Scope: Arm boards before Armv8.5. JavaScriptCore is built for newer
+  Macs and writes `FRINT32Z` and `FJCVTZS` into the code it makes, whatever `hw.optional.arm.*` says. `ikernel` does both in software. A
+  trap costs about 200 times the instruction, so `webkit-plain.py` changes the nine places that write `FRINT32Z`, and `ikernel` replaces an
+  `FJCVTZS` by a branch to plain code at its first trap. `WEBKIT_PLAIN=off` in `idroid.txt` puts the original words back.
+  Checked: the test scripts give the same results as Node.
+- **A service that ended never comes back; `launchd.log` says "Abandoning service instance".** `launchd` ends services through `proc_info`
+  calls 7 and 0x11 to 0x14, and `ikernel` answered "not supported". Fixed in the iDroid fork: 30 such lines in a short session before, 0 after.
+- **The desktop stays black after a wallpaper extension crashed.** `WallpaperAgent` goes on asking the dead connection. `ikernel` ends it with
+  the extension, `launchd` starts both: back after 3 s.
+- **After a GPU reset nothing draws right.** Vulkan's device is lost for good. `gpu-host` now ends (`RVG_EXIT_WHEN_LOST=1`) and is started again;
+  background programs that drew with it end too, `loginwindow`, applications and the wallpaper stay. Tested by ending `gpu-host`, not with a
+  real reset.
+- **Programs ended while the compressed memory was almost empty.** `ikernel` looked at the available memory only. It now sends macOS's own
+  memory pressure notices first.
+- **Never give imported memory to a CPU job of the V3D kernel driver** (indirect dispatch, timestamp copy): it reads a null pointer. The
+  driver patch copies through a buffer of its own.
+- **16 lanes ask for 16 textures, 15 get the first one's.** The TMU takes a parameter from a register in lane 0 only. The patch moves the
+  address there (`BALLOT`, `SHUFFLE`). `v3d/vktest/t.c` checks it.

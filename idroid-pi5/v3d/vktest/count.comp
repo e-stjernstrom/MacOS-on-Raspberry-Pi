@@ -1,0 +1,7 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 16) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Out { uint n; uint x, y, z; uint big; };
+layout(push_constant) uniform P { uint64_t out_addr; uint slot; } p;
+void main() { Out o = Out(p.out_addr); atomicAdd(o.n, 1u); if (gl_GlobalInvocationID.x == 0u) { o.x = gl_NumWorkGroups.x; o.y = gl_NumWorkGroups.y; o.z = gl_NumWorkGroups.z; } }

@@ -1,0 +1,2107 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index c42a3383..c1ae3a9c 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -21,6 +21,7 @@ libbroadcom_compiler_files = files(
+   'v3d_compiler.h',
+   'v3d_nir_lower_blend.c',
+   'v3d_nir_lower_io.c',
++  'v3d_nir_lower_bindless.c',
+   'v3d_nir_lower_image_load_store.c',
+   'v3d_nir_lower_line_smooth.c',
+   'v3d_nir_lower_load_store_bitsize.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index d56d8db4..9c5dbd64 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -3779,12 +3779,9 @@ emit_load_local_invocation_index(struct v3d_compile *c)
+  * disable lanes that may be disabled because of non-uniform control
+  * flow.
+  */
+-static enum v3d_qpu_cond
+-setup_subgroup_control_flow_condition(struct v3d_compile *c)
++enum v3d_qpu_cond
++v3d_running_lanes(struct v3d_compile *c)
+ {
+-        assert(c->s->info.stage == MESA_SHADER_FRAGMENT ||
+-               c->s->info.stage == MESA_SHADER_COMPUTE);
+-
+         enum v3d_qpu_cond cond = V3D_QPU_COND_NONE;
+ 
+         /* We need to make sure that terminated lanes in fragment shaders are
+@@ -3992,6 +3989,14 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 ntq_store_def(c, &instr->def, 0, vir_MOV(c, c->vid));
+                 break;
+ 
++        case nir_intrinsic_load_first_vertex:
++                ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_FIRST_VERTEX, 0));
++                break;
++
++        case nir_intrinsic_load_first_vertex_addr_v3d:
++                ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_FIRST_VERTEX_ADDR, 0));
++                break;
++
+         case nir_intrinsic_load_draw_id:
+                 ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_DRAW_ID, 0));
+                 break;
+@@ -4228,6 +4233,12 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 ntq_store_def(c, &instr->def, 0, vir_IID(c));
+                 break;
+ 
++        case nir_intrinsic_load_desc_set_address_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_DESC_SET_ADDR,
++                                          nir_intrinsic_desc_set(instr)));
++                break;
++
+         case nir_intrinsic_load_fb_layers_v3d:
+                 ntq_store_def(c, &instr->def, 0,
+                               vir_uniform(c, QUNIFORM_FB_LAYERS, 0));
+@@ -4407,7 +4418,7 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         case nir_intrinsic_ballot: {
+                 assert(c->devinfo->ver >= 71);
+                 struct qreg value = ntq_get_src(c, instr->src[0], 0);
+-                enum v3d_qpu_cond cond = setup_subgroup_control_flow_condition(c);
++                enum v3d_qpu_cond cond = v3d_running_lanes(c);
+                 struct qreg res = vir_get_temp(c);
+                 vir_set_cond(vir_BALLOT_dest(c, res, value), cond);
+                 ntq_store_def(c, &instr->def, 0, vir_MOV(c, res));
+@@ -4426,7 +4437,7 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         case nir_intrinsic_read_first_invocation: {
+                 assert(c->devinfo->ver >= 71);
+                 struct qreg value = ntq_get_src(c, instr->src[0], 0);
+-                enum v3d_qpu_cond cond = setup_subgroup_control_flow_condition(c);
++                enum v3d_qpu_cond cond = v3d_running_lanes(c);
+                 struct qreg res = vir_get_temp(c);
+                 vir_set_cond(vir_BCASTF_dest(c, res, value), cond);
+                 ntq_store_def(c, &instr->def, 0, vir_MOV(c, res));
+@@ -4446,7 +4457,7 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         case nir_intrinsic_vote_ieq: {
+                 assert(c->devinfo->ver >= 71);
+                 struct qreg value = ntq_get_src(c, instr->src[0], 0);
+-                enum v3d_qpu_cond cond = setup_subgroup_control_flow_condition(c);
++                enum v3d_qpu_cond cond = v3d_running_lanes(c);
+                 struct qreg res = vir_get_temp(c);
+                 vir_set_cond(instr->intrinsic == nir_intrinsic_vote_ieq ?
+                              vir_ALLEQ_dest(c, res, value) :
+@@ -4464,7 +4475,7 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         case nir_intrinsic_vote_all: {
+                 assert(c->devinfo->ver >= 71);
+                 struct qreg value = ntq_get_src(c, instr->src[0], 0);
+-                enum v3d_qpu_cond cond = setup_subgroup_control_flow_condition(c);
++                enum v3d_qpu_cond cond = v3d_running_lanes(c);
+                 struct qreg res = vir_get_temp(c);
+                 vir_set_cond(vir_ALLEQ_dest(c, res, value), cond);
+ 
+@@ -4488,7 +4499,7 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         case nir_intrinsic_vote_any: {
+                 assert(c->devinfo->ver >= 71);
+                 struct qreg value = ntq_get_src(c, instr->src[0], 0);
+-                enum v3d_qpu_cond cond = setup_subgroup_control_flow_condition(c);
++                enum v3d_qpu_cond cond = v3d_running_lanes(c);
+                 struct qreg res = vir_get_temp(c);
+                 vir_set_cond(vir_ALLEQ_dest(c, res, value), cond);
+ 
+diff --git a/src/broadcom/compiler/qpu_schedule.c b/src/broadcom/compiler/qpu_schedule.c
+index dbf047a7..dca37bd8 100644
+--- a/src/broadcom/compiler/qpu_schedule.c
++++ b/src/broadcom/compiler/qpu_schedule.c
+@@ -240,6 +240,10 @@ process_waddr_deps(struct schedule_state *state, struct schedule_node *n,
+ {
+         if (!magic) {
+                 add_write_dep(state, &state->last_rf[waddr], n);
++        } else if (waddr == V3D_QPU_WADDR_TMUC) {
++                /* as the wrtmuc signal: in order with the other parameters */
++                add_read_dep(state, state->last_tmu_write, n);
++                add_write_dep(state, &state->last_tmu_config, n);
+         } else if (v3d_qpu_magic_waddr_is_tmu(state->devinfo, waddr)) {
+                 if (can_reorder_tmu_write(state->devinfo, waddr))
+                         add_read_dep(state, state->last_tmu_write, n);
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 62d86518..d8a5b153 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -288,6 +288,9 @@ enum quniform_contents {
+          * This is used to cap gl_Layer in geometry shaders to avoid
+          * out-of-bounds accesses into the tile state during binning.
+          */
++        /* The address of the bound descriptor set "data" */
++        QUNIFORM_DESC_SET_ADDR,
++
+         QUNIFORM_FB_LAYERS,
+ 
+         /**
+@@ -308,6 +311,13 @@ enum quniform_contents {
+          */
+         QUNIFORM_DRAW_ID,
+ 
++        /**
++         * The first vertex of the draw, and the address to read it from where
++         * the draw is indirect (0 otherwise)
++         */
++        QUNIFORM_FIRST_VERTEX,
++        QUNIFORM_FIRST_VERTEX_ADDR,
++
+         /**
+          * Blend constants for software blend.
+          */
+@@ -373,8 +383,34 @@ struct v3d_key {
+         bool robust_image_access;
+         bool robust_image_access_2;
+         bool null_descriptor;
++        bool texture_indexed_sampler_formats;
+ };
+ 
++static inline unsigned
++v3d_tex_return_index(const struct v3d_key *key, const nir_tex_instr *tex)
++{
++        if (key->texture_indexed_sampler_formats)
++                return tex->texture_index;
++
++        return nir_tex_instr_need_sampler(tex) ?
++                tex->sampler_index : tex->backend_flags;
++}
++
++/* P1 hardware flags occupy bits 0–2. Gallium uses bits 16–23 to
++ * retain the view index alongside the sampler index in bits 24–31.
++ */
++static inline unsigned
++v3d_tmu_p1_texture_index(uint32_t data)
++{
++        return (data >> 16) & 0xff;
++}
++
++static inline uint32_t
++v3d_tmu_p1_flags(uint32_t data)
++{
++        return data & 0x7;
++}
++
+ struct v3d_fs_key {
+         struct v3d_key base;
+         bool is_points;
+@@ -986,6 +1022,9 @@ struct v3d_vs_prog_data {
+ 
+         bool uses_iid, uses_biid, uses_vid;
+ 
++        /* Whether its uniforms have the draw's number or first vertex */
++        bool uses_draw_params;
++
+         /* Number of components read from each vertex attribute. */
+         uint8_t vattr_sizes[V3D_MAX_VS_INPUTS / 4];
+ 
+@@ -1194,6 +1233,7 @@ bool vir_writes_r4_implicitly(const struct v3d_device_info *devinfo, struct qins
+ struct qreg vir_follow_movs(struct v3d_compile *c, struct qreg reg);
+ uint8_t vir_channels_written(struct qinst *inst);
+ struct qreg ntq_get_src(struct v3d_compile *c, nir_src src, int i);
++enum v3d_qpu_cond v3d_running_lanes(struct v3d_compile *c);
+ void ntq_store_def(struct v3d_compile *c, nir_def *def, int chan,
+                    struct qreg result);
+ bool ntq_tmu_fifo_overflow(struct v3d_compile *c, uint32_t components);
+@@ -1227,6 +1267,42 @@ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_scratch(nir_shader *s);
+ bool v3d_nir_lower_txf_ms(nir_shader *s);
+ bool v3d_nir_lower_txf_buffer_rgb32(nir_shader *s, uint32_t sampler_mask);
++/* What a shader has to know of a texture it gets by address: these 32-bit words follow
++ * the texture shader state in the descriptor.
++ */
++#define V3D_BINDLESS_INFO_OFFSET 32
++#define V3D_BINDLESS_INFO_SIZE 32
++enum v3d_bindless_info {
++        V3D_BINDLESS_WIDTH, /* then height, depth, layers */
++        V3D_BINDLESS_LAYERS = 3,
++        V3D_BINDLESS_LEVELS,
++        V3D_BINDLESS_SAMPLES,
++        V3D_BINDLESS_STORE, /* enum v3d_bindless_store | words a pixel << 8 */
++};
++enum v3d_bindless_store {
++        V3D_BINDLESS_STORE_RAW32,
++        V3D_BINDLESS_STORE_HALF,
++        V3D_BINDLESS_STORE_UNORM16,
++        V3D_BINDLESS_STORE_SNORM16,
++        V3D_BINDLESS_STORE_INT16,
++        V3D_BINDLESS_STORE_UNORM8,
++        V3D_BINDLESS_STORE_SNORM8,
++        V3D_BINDLESS_STORE_INT8,
++        V3D_BINDLESS_STORE_BGRA8,
++        V3D_BINDLESS_STORE_R11G11B10,
++        V3D_BINDLESS_STORE_RGB10A2,
++        V3D_BINDLESS_STORE_RGB9E5,
++};
++/* a sampler's own word: bits for TMU config parameter 1 */
++#define V3D_BINDLESS_SAMPLER_FLAGS_OFFSET 28
++
++static inline bool
++v3d_tex_is_bindless(const nir_tex_instr *tex)
++{
++        return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
++}
++
++bool v3d_nir_lower_bindless(nir_shader *s, bool only_queries);
+ bool v3d_nir_lower_image_load_store(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_null_descriptors(nir_shader *s);
+ bool v3d_nir_lower_global_2x32(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_bindless.c b/src/broadcom/compiler/v3d_nir_lower_bindless.c
+new file mode 100644
+index 00000000..358b041e
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_bindless.c
+@@ -0,0 +1,225 @@
++/*
++ * Copyright 2026 The MacOS-on-Raspberry-Pi contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Textures, samplers and storage images that the shader reaches by the address
++ * of their descriptor (bindless).
++ *
++ * Vulkan's frontend gives them as nir_tex_src_texture_handle,
++ * nir_tex_src_sampler_handle, or a first source of an image intrinsic that is no
++ * constant: the 32-bit GPU address of the texture or sampler state. The TMU takes
++ * that address from a register. What the driver normally puts in the uniform stream
++ * at draw time is unknown here, so it is read from the words that follow the
++ * state (struct v3d_bindless_info).
++ */
++
++#include "v3d_compiler.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_format_convert.h"
++
++static nir_def *
++load_info(nir_builder *b, nir_def *handle, unsigned field, unsigned comps)
++{
++        nir_def *addr = nir_iadd_imm(b, handle, V3D_BINDLESS_INFO_OFFSET + 4 * field);
++        return nir_load_global_2x32(b, comps, 32,
++                                    nir_vec2(b, addr, nir_imm_int(b, 0)),
++                                    .align_mul = comps == 1 ? 4 : 16,
++                                    .align_offset = 0,
++                                    .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE |
++                                              ACCESS_NON_WRITEABLE);
++}
++
++static nir_def *
++size_of(nir_builder *b, nir_def *handle, nir_def *lod, enum glsl_sampler_dim dim,
++        bool is_array, unsigned comps)
++{
++        nir_def *whd = load_info(b, handle, V3D_BINDLESS_WIDTH, 4);
++        nir_def *res[4];
++        for (unsigned i = 0; i < comps; i++) {
++                if (is_array && i == comps - 1) {
++                        res[i] = nir_channel(b, whd, 3);
++                } else {
++                        res[i] = nir_channel(b, whd, MIN2(i, 2));
++                        if (lod) {
++                                /* 0 for a null descriptor */
++                                nir_def *small = nir_umax_imm(b, nir_ushr(b, res[i], lod), 1);
++                                res[i] = nir_bcsel(b, nir_ieq_imm(b, res[i], 0), res[i], small);
++                        }
++                }
++        }
++        return nir_vec(b, res, comps);
++}
++
++static bool
++lower_tex(nir_builder *b, nir_tex_instr *tex)
++{
++        int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++        if (h < 0)
++                return false;
++        nir_def *handle = tex->src[h].src.ssa;
++
++        b->cursor = nir_before_instr(&tex->instr);
++        nir_def *res;
++        switch (tex->op) {
++        case nir_texop_txs: {
++                int l = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++                bool has_lod = l >= 0 && tex->sampler_dim != GLSL_SAMPLER_DIM_RECT &&
++                               tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
++                               tex->sampler_dim != GLSL_SAMPLER_DIM_MS;
++                res = size_of(b, handle, has_lod ? tex->src[l].src.ssa : NULL,
++                              tex->sampler_dim, tex->is_array, tex->def.num_components);
++                break;
++        }
++        case nir_texop_query_levels:
++                res = load_info(b, handle, V3D_BINDLESS_LEVELS, 1);
++                break;
++        case nir_texop_texture_samples:
++                res = load_info(b, handle, V3D_BINDLESS_SAMPLES, 1);
++                break;
++        default:
++                return false;
++        }
++        nir_def_replace(&tex->def, res);
++        return true;
++}
++
++/* 'bits' per channel, 'n' channels, from the first word on */
++static nir_def *
++pack(nir_builder *b, nir_def **c, unsigned n, unsigned bits)
++{
++        nir_def *w = NULL;
++        for (unsigned i = 0; i < n; i++) {
++                nir_def *v = nir_iand_imm(b, c[i], BITFIELD_MASK(bits));
++                v = nir_ishl_imm(b, v, i * bits);
++                w = w ? nir_ior(b, w, v) : v;
++        }
++        return w;
++}
++
++/* The TMU stores raw words. The format is known only when the shader runs. */
++static void
++lower_store(nir_builder *b, nir_intrinsic_instr *intr)
++{
++        nir_def *handle = intr->src[0].ssa;
++        nir_def *color = nir_pad_vector_imm_int(b, intr->src[3].ssa, 0, 4);
++        const bool is_float =
++                nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) == nir_type_float;
++        nir_def *code = load_info(b, handle, V3D_BINDLESS_STORE, 1);
++        nir_def *kind = nir_iand_imm(b, code, 0xff);
++        nir_def *words = nir_ushr_imm(b, code, 8);
++
++#define KIND(k) nir_ieq_imm(b, kind, k)
++        nir_def *in[4], *c16[4], *c8[4];
++        nir_def *swap = KIND(V3D_BINDLESS_STORE_BGRA8);
++        for (unsigned i = 0; i < 4; i++)
++                in[i] = nir_channel(b, color, i);
++
++        nir_def *one = in[0], *two0 = in[0], *two1 = in[1];
++        if (is_float) {
++                nir_def *r = nir_bcsel(b, swap, in[2], in[0]);
++                nir_def *bl = nir_bcsel(b, swap, in[0], in[2]);
++                in[0] = r;
++                in[2] = bl;
++                nir_def *snorm8 = KIND(V3D_BINDLESS_STORE_SNORM8);
++                nir_def *snorm16 = KIND(V3D_BINDLESS_STORE_SNORM16);
++                nir_def *unorm16 = KIND(V3D_BINDLESS_STORE_UNORM16);
++                static const unsigned b8[1] = { 8 }, b16[1] = { 16 }, b10[1] = { 10 }, b2[1] = { 2 };
++                nir_def *c10[4];
++                for (unsigned i = 0; i < 4; i++) {
++                        c8[i] = nir_bcsel(b, snorm8, nir_format_float_to_snorm(b, in[i], b8),
++                                          nir_format_float_to_unorm(b, in[i], b8));
++                        c16[i] = nir_bcsel(b, snorm16, nir_format_float_to_snorm(b, in[i], b16),
++                                 nir_bcsel(b, unorm16, nir_format_float_to_unorm(b, in[i], b16),
++                                           nir_format_float_to_half(b, in[i])));
++                        c10[i] = nir_format_float_to_unorm(b, in[i], i == 3 ? b2 : b10);
++                }
++                nir_def *is8 = nir_ior(b, nir_ior(b, swap, snorm8), KIND(V3D_BINDLESS_STORE_UNORM8));
++                nir_def *raw = KIND(V3D_BINDLESS_STORE_RAW32);
++                one = nir_bcsel(b, raw, one,
++                      nir_bcsel(b, is8, pack(b, c8, 4, 8),
++                      nir_bcsel(b, KIND(V3D_BINDLESS_STORE_R11G11B10),
++                                nir_format_pack_11f11f10f(b, nir_vec3(b, in[0], in[1], in[2])),
++                      nir_bcsel(b, KIND(V3D_BINDLESS_STORE_RGB10A2),
++                                nir_ior(b, pack(b, c10, 3, 10), nir_ishl_imm(b, c10[3], 30)),
++                      nir_bcsel(b, KIND(V3D_BINDLESS_STORE_RGB9E5),
++                                nir_format_pack_r9g9b9e5(b, nir_vec3(b, in[0], in[1], in[2])),
++                                pack(b, c16, 2, 16))))));
++                two0 = nir_bcsel(b, raw, two0, pack(b, c16, 2, 16));
++                two1 = nir_bcsel(b, raw, two1, pack(b, c16 + 2, 2, 16));
++        } else {
++                nir_def *raw = KIND(V3D_BINDLESS_STORE_RAW32);
++                one = nir_bcsel(b, raw, one,
++                      nir_bcsel(b, KIND(V3D_BINDLESS_STORE_INT8), pack(b, in, 4, 8),
++                      nir_bcsel(b, KIND(V3D_BINDLESS_STORE_RGB10A2),
++                                nir_ior(b, pack(b, in, 3, 10), nir_ishl_imm(b, in[3], 30)),
++                                pack(b, in, 2, 16))));
++                two0 = nir_bcsel(b, raw, two0, pack(b, in, 2, 16));
++                two1 = nir_bcsel(b, raw, two1, pack(b, in + 2, 2, 16));
++        }
++
++        /* one store for each count of words: the TMU wants as many as the format has */
++        for (unsigned n = 1; n <= 4; n *= 2) {
++                nir_push_if(b, nir_ieq_imm(b, words, n));
++                nir_intrinsic_instr *st =
++                        nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++                nir_def *v = n == 1 ? one : n == 2 ? nir_vec2(b, two0, two1) : color;
++                st->src[3] = nir_src_for_ssa(v);
++                st->num_components = v->num_components;
++                nir_builder_instr_insert(b, &st->instr);
++                nir_pop_if(b, NULL);
++        }
++        nir_instr_remove(&intr->instr);
++}
++
++static bool
++lower_image(nir_builder *b, nir_intrinsic_instr *intr, bool only_queries)
++{
++        if (only_queries && intr->intrinsic == nir_intrinsic_image_store)
++                return false;
++        switch (intr->intrinsic) {
++        case nir_intrinsic_image_store:
++        case nir_intrinsic_image_size:
++        case nir_intrinsic_image_samples:
++                break;
++        default:
++                return false;
++        }
++        if (nir_src_is_const(intr->src[0]))
++                return false;
++
++        b->cursor = nir_before_instr(&intr->instr);
++        nir_def *res;
++        if (intr->intrinsic == nir_intrinsic_image_store) {
++                lower_store(b, intr);
++                return true;
++        } else if (intr->intrinsic == nir_intrinsic_image_size) {
++                res = size_of(b, intr->src[0].ssa, NULL, nir_intrinsic_image_dim(intr),
++                              nir_intrinsic_image_array(intr), intr->def.num_components);
++        } else {
++                res = load_info(b, intr->src[0].ssa, V3D_BINDLESS_SAMPLES, 1);
++        }
++        nir_def_replace(&intr->def, res);
++        return true;
++}
++
++bool
++v3d_nir_lower_bindless(nir_shader *s, bool only_queries)
++{
++        bool progress = false;
++        nir_foreach_function_impl(impl, s) {
++                nir_builder b = nir_builder_create(impl);
++                bool p = false;
++                nir_foreach_block_safe(block, impl) {
++                        nir_foreach_instr_safe(instr, block) {
++                                if (instr->type == nir_instr_type_tex)
++                                        p |= lower_tex(&b, nir_instr_as_tex(instr));
++                                else if (instr->type == nir_instr_type_intrinsic)
++                                        p |= lower_image(&b, nir_instr_as_intrinsic(instr),
++                                                         only_queries);
++                        }
++                }
++                progress |= nir_progress(p, impl, nir_metadata_none);
++        }
++        return progress;
++}
+diff --git a/src/broadcom/compiler/v3d_nir_lower_image_load_store.c b/src/broadcom/compiler/v3d_nir_lower_image_load_store.c
+index bb817103..66b7baf7 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_image_load_store.c
++++ b/src/broadcom/compiler/v3d_nir_lower_image_load_store.c
+@@ -430,6 +430,8 @@ v3d_nir_lower_image_load_store_cb(nir_builder *b,
+         case nir_intrinsic_image_load:
+                 return v3d_nir_lower_image_load(b, intr);
+         case nir_intrinsic_image_store:
++                if (!nir_src_is_const(intr->src[0]))
++                        return false; /* v3d_nir_lower_bindless() did it */
+                 if (c->devinfo->ver >= 71)
+                         return v3d71_nir_lower_image_store(b, intr);
+                 else
+diff --git a/src/broadcom/compiler/v3d_tex.c b/src/broadcom/compiler/v3d_tex.c
+index 7c159c93..dd666ac2 100644
+--- a/src/broadcom/compiler/v3d_tex.c
++++ b/src/broadcom/compiler/v3d_tex.c
+@@ -61,6 +61,43 @@ vir_WRTMUC(struct v3d_compile *c, enum quniform_contents contents, uint32_t data
+         inst->uniform = vir_get_uniform_index(c, contents, data);
+ }
+ 
++/* An address for the TMU from a register. The TMU takes one value for all lanes, so it has to
++ * come from a lane that runs. To be called before the first TMU write of an operation:
++ * reading the source can wait for another one.
++ */
++static struct qreg
++vir_tmu_address(struct v3d_compile *c, nir_src src)
++{
++        struct qreg v = ntq_get_src(c, src, 0);
++        enum v3d_qpu_cond cond = v3d_running_lanes(c);
++        struct qreg one = vir_get_temp(c);
++
++        assert(c->devinfo->ver >= 71);
++        if (cond == V3D_QPU_COND_NONE) {
++                vir_BCASTF_dest(c, one, v);
++                return one;
++        }
++
++        /* The TMU reads its parameter from lane 0, and lane 0 may have left the
++         * loop already. A conditional BCASTF would not write there: find a running
++         * lane and copy its value to every lane, running or not.
++         */
++        vir_MOV_dest(c, one, vir_uniform_ui(c, 0));
++        vir_MOV_cond(c, cond, one, vir_uniform_ui(c, ~0));
++        struct qreg lane = vir_SUB(c, vir_uniform_ui(c, 31),
++                                   vir_CLZ(c, vir_BALLOT(c, one)));
++        return vir_SHUFFLE(c, v, lane);
++}
++
++/* A parameter from a register: such an address with 'flags' in its low bits */
++static void
++vir_TMUC(struct v3d_compile *c, struct qreg v, uint32_t flags)
++{
++        if (flags)
++                v = vir_OR(c, v, vir_uniform_ui(c, flags));
++        vir_MOV_dest(c, vir_reg(QFILE_MAGIC, V3D_QPU_WADDR_TMUC), v);
++}
++
+ static const struct V3D42_TMU_CONFIG_PARAMETER_1 p1_unpacked_default = {
+         .per_pixel_mask_enable = true,
+ };
+@@ -196,6 +233,10 @@ handle_tex_src(struct v3d_compile *c,
+                 break;
+         }
+ 
++        case nir_tex_src_texture_handle:
++        case nir_tex_src_sampler_handle:
++                break; /* in the configuration */
++
+         default:
+                 UNREACHABLE("unknown texture source");
+         }
+@@ -231,18 +272,14 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+ {
+         unsigned texture_idx = instr->texture_index;
+ 
+-        /* For instructions that don't have a sampler (i.e. txf) we bind
+-         * default sampler state via the backend_flags to handle precision.
+-         */
+-        unsigned sampler_idx = nir_tex_instr_need_sampler(instr) ?
+-                               instr->sampler_index : instr->backend_flags;
+-
+         /* Even if the texture operation doesn't need a sampler by
+          * itself, we still need to add the sampler configuration
+          * parameter if the output is 32 bit
+          */
+-        bool output_type_32_bit =
+-                (c->key->sampler_is_32b & (1 << sampler_idx));
++        const int handle = nir_tex_instr_src_index(instr, nir_tex_src_texture_handle);
++        const int sampler_handle = nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle);
++        bool output_type_32_bit = handle >= 0 ||
++                (c->key->sampler_is_32b & (1u << v3d_tex_return_index(c->key, instr)));
+ 
+         struct V3D42_TMU_CONFIG_PARAMETER_0 p0_unpacked = {
+         };
+@@ -264,6 +301,12 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+         p2_unpacked.disable_autolod = instr->op == nir_texop_tg4;
+         p2_unpacked.lod_query = instr->op == nir_texop_lod;
+ 
++        struct qreg texture_addr = c->undef, sampler_addr = c->undef;
++        if (handle >= 0)
++                texture_addr = vir_tmu_address(c, instr->src[handle].src);
++        if (sampler_handle >= 0)
++                sampler_addr = vir_tmu_address(c, instr->src[sampler_handle].src);
++
+         const unsigned tmu_writes = get_required_tex_tmu_writes(c, instr);
+ 
+         /* The input FIFO has 16 slots across all threads so if we require
+@@ -298,9 +341,12 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+          * which will be be used by the driver to decide which texture to put
+          * in the actual address field.
+          */
+-        p0_packed |= texture_idx << 24;
+-
+-        vir_WRTMUC(c, QUNIFORM_TMU_CONFIG_P0, p0_packed);
++        if (handle >= 0) {
++                vir_TMUC(c, texture_addr, p0_packed);
++        } else {
++                p0_packed |= texture_idx << 24;
++                vir_WRTMUC(c, QUNIFORM_TMU_CONFIG_P0, p0_packed);
++        }
+ 
+         /* p1 is optional, but we can skip it only if p2 can be skipped too */
+         bool needs_p2_config =
+@@ -337,13 +383,17 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+                                                   (uint8_t *)&p1_packed,
+                                                   &p1_unpacked);
+ 
+-                if (nir_tex_instr_need_sampler(instr)) {
++                if (sampler_handle >= 0 && nir_tex_instr_need_sampler(instr)) {
++                        vir_TMUC(c, sampler_addr, p1_packed);
++                } else if (nir_tex_instr_need_sampler(instr)) {
+                         /* Load sampler_idx number into the high bits of the
+                          * sampler address field, which will be be used by the
+                          * driver to decide which sampler to put in the actual
+                          * address field.
+                          */
+-                        p1_packed |= sampler_idx << 24;
++                        p1_packed |= instr->sampler_index << 24;
++                        if (c->key->texture_indexed_sampler_formats)
++                                p1_packed |= texture_idx << 16;
+ 
+                         vir_WRTMUC(c, QUNIFORM_TMU_CONFIG_P1, p1_packed);
+                 } else {
+@@ -565,7 +615,9 @@ v3d_vir_emit_image_load_store(struct v3d_compile *c,
+                               nir_intrinsic_instr *instr)
+ {
+         unsigned format = nir_intrinsic_format(instr);
+-        unsigned unit = nir_src_as_uint(instr->src[0]);
++        const bool bindless = !nir_src_is_const(instr->src[0]);
++        unsigned unit = bindless ? 0 : nir_src_as_uint(instr->src[0]);
++        struct qreg image_addr = bindless ? vir_tmu_address(c, instr->src[0]) : c->undef;
+ 
+         struct V3D42_TMU_CONFIG_PARAMETER_0 p0_unpacked = {
+         };
+@@ -641,7 +693,10 @@ v3d_vir_emit_image_load_store(struct v3d_compile *c,
+         if (ntq_tmu_fifo_overflow(c, return_channels))
+                 ntq_flush_tmu(c);
+ 
+-        vir_WRTMUC(c, QUNIFORM_IMAGE_TMU_CONFIG_P0, p0_packed);
++        if (bindless)
++                vir_TMUC(c, image_addr, p0_packed);
++        else
++                vir_WRTMUC(c, QUNIFORM_IMAGE_TMU_CONFIG_P0, p0_packed);
+         if (memcmp(&p1_unpacked, &p1_unpacked_default, sizeof(p1_unpacked)))
+                    vir_WRTMUC(c, QUNIFORM_CONSTANT, p1_packed);
+         if (memcmp(&p2_unpacked, &p2_unpacked_default, sizeof(p2_unpacked)))
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 8544ca13..13eb773c 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -635,8 +635,10 @@ lower_tex_packing_cb(const nir_tex_instr *tex, const void *data)
+ {
+    struct v3d_compile *c = (struct v3d_compile *) data;
+ 
+-   int sampler_index = nir_tex_instr_need_sampler(tex) ?
+-      tex->sampler_index : tex->backend_flags;
++   if (v3d_tex_is_bindless(tex))
++      return nir_lower_tex_packing_none;
++
++   unsigned sampler_index = v3d_tex_return_index(c->key, tex);
+ 
+    return (c->key->sampler_is_32b & (1 << sampler_index)) ?
+       nir_lower_tex_packing_none : nir_lower_tex_packing_16;
+@@ -879,6 +881,13 @@ v3d_vs_set_prog_data(struct v3d_compile *c,
+                         var->data.driver_location;
+         }
+ 
++        for (uint32_t i = 0; i < c->num_uniforms; i++) {
++                if (c->uniform_contents[i] == QUNIFORM_DRAW_ID ||
++                    c->uniform_contents[i] == QUNIFORM_FIRST_VERTEX ||
++                    c->uniform_contents[i] == QUNIFORM_FIRST_VERTEX_ADDR)
++                        prog_data->uses_draw_params = true;
++        }
++
+         prog_data->uses_vid = BITSET_TEST(c->s->info.system_values_read,
+                                           SYSTEM_VALUE_VERTEX_ID) ||
+                               BITSET_TEST(c->s->info.system_values_read,
+@@ -2012,10 +2021,14 @@ v3d_attempt_compile(struct v3d_compile *c)
+         if (c->devinfo->ver < 71 && c->key->robust_image_access_2)
+                 NIR_PASS(_, c->s, v3d_nir_lower_txf_lod_robustness);
+ 
++        NIR_PASS(_, c->s, v3d_nir_lower_bindless, false);
+         NIR_PASS(_, c->s, v3d_nir_lower_image_load_store, c);
+ 
+-        if (c->key->null_descriptor)
++        if (c->key->null_descriptor) {
+                 NIR_PASS(_, c->s, v3d_nir_lower_null_descriptors);
++                /* it asks for the size of each texture, bindless ones too */
++                NIR_PASS(_, c->s, v3d_nir_lower_bindless, true);
++        }
+ 
+         NIR_PASS(_, c->s, nir_opt_idiv_const, 8);
+         nir_lower_idiv_options idiv_options = {
+@@ -2037,6 +2050,7 @@ v3d_attempt_compile(struct v3d_compile *c)
+ 
+                 NIR_PASS(_, c->s, nir_lower_robust_access,
+                          should_lower_robustness, c->key);
++                NIR_PASS(_, c->s, v3d_nir_lower_bindless, true); /* its size queries */
+                 c->robust_access_lowered = true;
+         }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 6e6e6b14..6829bb48 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3051,6 +3051,24 @@ cmd_buffer_set_view_index(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ }
+ 
++/* The first vertex of the next draw for shaders that read it: its value, or the
++ * address the GPU will read it from in an indirect draw.
++ */
++static void
++cmd_buffer_set_first_vertex(struct v3dv_cmd_buffer *cmd_buffer,
++                            uint32_t value, uint32_t addr)
++{
++   if (cmd_buffer->state.first_vertex == value &&
++       cmd_buffer->state.first_vertex_addr == addr)
++      return;
++
++   cmd_buffer->state.first_vertex = value;
++   cmd_buffer->state.first_vertex_addr = addr;
++   if (cmd_buffer->state.gfx.pipeline &&
++       v3dv_pipeline_uses_draw_params(cmd_buffer->state.gfx.pipeline))
++      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++}
++
+ static void
+ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+                 struct v3dv_draw_info *info)
+@@ -3058,6 +3076,8 @@ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    uint32_t vertex_count =
+       info->vertex_count * info->instance_count;
+ 
++   cmd_buffer_set_first_vertex(cmd_buffer, info->first_vertex, 0);
++
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+    if (likely(!pass->multiview_enabled)) {
+       cmd_buffer_set_view_index(cmd_buffer, 0);
+@@ -3138,6 +3158,8 @@ v3dv_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+ 
+    uint32_t vertex_count = indexCount * instanceCount;
+ 
++   cmd_buffer_set_first_vertex(cmd_buffer, vertexOffset, 0);
++
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+    if (likely(!pass->multiview_enabled)) {
+       cmd_buffer_set_view_index(cmd_buffer, 0);
+@@ -3179,6 +3201,7 @@ v3dv_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+ 
+       cmd_buffer->state.draw_id = i;
+       cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++      cmd_buffer_set_first_vertex(cmd_buffer, vertexOffset, 0);
+ 
+       struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+       if (likely(!pass->multiview_enabled)) {
+@@ -3214,6 +3237,22 @@ v3dv_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+ 
++   if (v3dv_pipeline_uses_draw_params(cmd_buffer->state.gfx.pipeline)) {
++      if (drawCount > 1) {
++         /* One at a time: each has its own number and first vertex */
++         for (uint32_t i = 0; i < drawCount; i++) {
++            cmd_buffer->state.draw_id = i;
++            cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++            v3dv_CmdDrawIndirect(commandBuffer, _buffer, offset + i * (VkDeviceSize)stride, 1, stride);
++         }
++         cmd_buffer->state.draw_id = 0;
++         cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++         return;
++      }
++      cmd_buffer_set_first_vertex(cmd_buffer, 0,
++                                  buffer->mem->bo->offset + buffer->mem_offset + offset + 8);
++   }
++
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+    if (likely(!pass->multiview_enabled)) {
+       cmd_buffer_set_view_index(cmd_buffer, 0);
+@@ -3246,6 +3285,22 @@ v3dv_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+ 
++   if (v3dv_pipeline_uses_draw_params(cmd_buffer->state.gfx.pipeline)) {
++      if (drawCount > 1) {
++         /* One at a time: each has its own number and first vertex */
++         for (uint32_t i = 0; i < drawCount; i++) {
++            cmd_buffer->state.draw_id = i;
++            cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++            v3dv_CmdDrawIndexedIndirect(commandBuffer, _buffer, offset + i * (VkDeviceSize)stride, 1, stride);
++         }
++         cmd_buffer->state.draw_id = 0;
++         cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++         return;
++      }
++      cmd_buffer_set_first_vertex(cmd_buffer, 0,
++                                  buffer->mem->bo->offset + buffer->mem_offset + offset + 12);
++   }
++
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+    if (likely(!pass->multiview_enabled)) {
+       cmd_buffer_set_view_index(cmd_buffer, 0);
+@@ -4561,6 +4616,98 @@ cmd_buffer_dispatch_indirect(struct v3dv_cmd_buffer *cmd_buffer,
+    cmd_buffer->state.job = NULL;
+ }
+ 
++/* A buffer of the command buffer's own, in memory the kernel allocated.
++ *
++ * The kernel's CPU jobs (indirect dispatches, copies of timestamps) map the BO through
++ * the pages it allocated for it, and an imported dma-buf has none there: they must never
++ * be given one, which our cached memory is.
++ */
++struct v3dv_buffer *
++v3dv_cmd_buffer_shadow(struct v3dv_cmd_buffer *cmd_buffer, VkDeviceSize size)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++   VkDevice _device = v3dv_device_to_handle(device);
++
++   const VkBufferCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = size,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
++   };
++   VkBuffer buffer;
++   VkResult result = v3dv_CreateBuffer(_device, &info, &device->vk.alloc, &buffer);
++   if (result != VK_SUCCESS) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return NULL;
++   }
++   v3dv_cmd_buffer_add_private_obj(
++      cmd_buffer, (uint64_t)(uintptr_t)buffer,
++      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyBuffer);
++
++   const VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = align64(size, V3D_NON_COHERENT_ATOM_SIZE) + V3D_NON_COHERENT_ATOM_SIZE,
++      .memoryTypeIndex = 0,
++   };
++   VkDeviceMemory memory;
++   result = v3dv_AllocateMemory(_device, &alloc, &device->vk.alloc, &memory);
++   if (result != VK_SUCCESS) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return NULL;
++   }
++   v3dv_cmd_buffer_add_private_obj(
++      cmd_buffer, (uint64_t)(uintptr_t)memory,
++      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_FreeMemory);
++
++   const VkBindBufferMemoryInfo bind = {
++      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
++      .buffer = buffer,
++      .memory = memory,
++   };
++   v3dv_BindBufferMemory2(_device, 1, &bind);
++   return v3dv_buffer_from_handle(buffer);
++}
++
++/* Copies between such a buffer and the application's, after all that was recorded before
++ * and before all that is recorded after.
++ */
++void
++v3dv_cmd_buffer_copy_shadow(struct v3dv_cmd_buffer *cmd_buffer,
++                            struct v3dv_buffer *dst, VkDeviceSize dst_offset,
++                            struct v3dv_buffer *src, VkDeviceSize src_offset,
++                            VkDeviceSize size)
++{
++   VkCommandBuffer cmd = v3dv_cmd_buffer_to_handle(cmd_buffer);
++   const VkMemoryBarrier2 all = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
++   };
++   const VkDependencyInfo dep = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &all,
++   };
++   const VkBufferCopy2 region = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
++      .srcOffset = src_offset,
++      .dstOffset = dst_offset,
++      .size = size,
++   };
++   const VkCopyBufferInfo2 copy = {
++      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
++      .srcBuffer = v3dv_buffer_to_handle(src),
++      .dstBuffer = v3dv_buffer_to_handle(dst),
++      .regionCount = 1,
++      .pRegions = &region,
++   };
++   v3dv_CmdPipelineBarrier2(cmd, &dep);
++   v3dv_CmdCopyBuffer2(cmd, &copy);
++   v3dv_CmdPipelineBarrier2(cmd, &dep);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+                          VkBuffer _buffer,
+@@ -4571,6 +4718,15 @@ v3dv_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+ 
+    assert(offset <= UINT32_MAX);
+ 
++   if (buffer->mem->cached) {
++      struct v3dv_buffer *copy = v3dv_cmd_buffer_shadow(cmd_buffer, sizeof(VkDispatchIndirectCommand));
++      v3dv_return_if_oom(cmd_buffer, NULL);
++      v3dv_cmd_buffer_copy_shadow(cmd_buffer, copy, 0, buffer, offset,
++                                  sizeof(VkDispatchIndirectCommand));
++      buffer = copy;
++      offset = 0;
++   }
++
+    cmd_buffer_emit_pre_dispatch(cmd_buffer);
+    cmd_buffer_dispatch_indirect(cmd_buffer, buffer, offset);
+ }
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index b2135a8b..fb42ac24 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -493,6 +493,10 @@ struct v3dv_cmd_buffer_state {
+    /* Current draw ID for multidraw */
+    uint32_t draw_id;
+ 
++   /* For shaders that read the first vertex: its value where the address is 0 */
++   uint32_t first_vertex;
++   uint32_t first_vertex_addr;
++
+    /* Used to flag OOM conditions during command buffer recording */
+    bool oom;
+ 
+@@ -707,6 +711,12 @@ void v3dv_cmd_buffer_copy_query_results(struct v3dv_cmd_buffer *cmd_buffer,
+ void v3dv_cmd_buffer_add_tfu_job(struct v3dv_cmd_buffer *cmd_buffer,
+                                  struct drm_v3d_submit_tfu *tfu);
+ 
++struct v3dv_buffer *v3dv_cmd_buffer_shadow(struct v3dv_cmd_buffer *cmd_buffer,
++                                           VkDeviceSize size);
++void v3dv_cmd_buffer_copy_shadow(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_buffer *dst, VkDeviceSize dst_offset,
++                                 struct v3dv_buffer *src, VkDeviceSize src_offset,
++                                 VkDeviceSize size);
+ void v3dv_cmd_buffer_add_private_obj(struct v3dv_cmd_buffer *cmd_buffer,
+                                      uint64_t obj,
+                                      v3dv_cmd_buffer_private_obj_destroy_cb destroy_cb);
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index e24f2d8a..b75c23b7 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -21,6 +21,7 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include "vk_format.h"
+ #include "vk_descriptors.h"
+ #include "vk_util.h"
+ 
+@@ -309,6 +310,7 @@ blake3_update_descriptor_set_binding_layout(blake3_hasher *ctx,
+    BLAKE3_UPDATE_VALUE(ctx, layout->descriptor_offset);
+    BLAKE3_UPDATE_VALUE(ctx, layout->immutable_samplers_offset);
+    BLAKE3_UPDATE_VALUE(ctx, layout->plane_stride);
++   BLAKE3_UPDATE_VALUE(ctx, layout->bindless);
+ 
+    if (layout->immutable_samplers_offset) {
+       const struct v3dv_sampler *immutable_samplers =
+@@ -769,6 +771,10 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+       set_layout->binding[binding_number].type = binding->descriptorType;
+       set_layout->binding[binding_number].array_size = binding->descriptorCount;
+       set_layout->binding[binding_number].descriptor_index = descriptor_count;
++      set_layout->binding[binding_number].bindless =
++         device->devinfo.ver >= 71 &&
++         (binding->descriptorCount > MAX_SAMPLED_IMAGES ||
++          (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT));
+       set_layout->binding[binding_number].dynamic_offset_index = dynamic_offset_count;
+       set_layout->binding[binding_number].plane_stride = plane_stride;
+ 
+@@ -863,6 +869,17 @@ out_of_pool_memory(const struct v3dv_device *device,
+       return VK_ERROR_OUT_OF_POOL_MEMORY;
+ }
+ 
++/* the word of a sampler's descriptor that v3dv_pipeline.c adds to a sampler's address */
++static void
++write_sampler_flags(struct v3dv_device *device, uint8_t *desc_map,
++                    const struct v3dv_sampler *sampler)
++{
++   uint32_t flags = 0;
++   if (sampler->unnormalized_coordinates)
++      v3d_pack_unnormalized_coordinates(&device->devinfo, &flags, true);
++   memcpy(desc_map + V3D_BINDLESS_SAMPLER_FLAGS_OFFSET, &flags, sizeof flags);
++}
++
+ static VkResult
+ descriptor_set_create(struct v3dv_device *device,
+                       struct v3dv_descriptor_pool *pool,
+@@ -969,6 +986,7 @@ descriptor_set_create(struct v3dv_device *device,
+ 
+             memcpy(desc_map, samplers[i].sampler_state,
+                    sizeof(samplers[i].sampler_state));
++            write_sampler_flags(device, desc_map, &samplers[i]);
+          }
+       }
+    }
+@@ -1089,6 +1107,40 @@ write_buffer_descriptor(struct v3dv_descriptor *descriptor,
+    }
+ }
+ 
++/* The words after a texture state: see enum v3d_bindless_info */
++static void
++write_bindless_info(uint8_t *desc_map, uint32_t width, uint32_t height, uint32_t depth,
++                    uint32_t layers, uint32_t levels, uint32_t samples,
++                    enum pipe_format format)
++{
++   uint32_t info[V3D_BINDLESS_INFO_SIZE / 4] = { width, height, depth, layers, levels, samples };
++   const struct util_format_description *desc = util_format_description(format);
++
++   if (format != PIPE_FORMAT_NONE && desc->layout == UTIL_FORMAT_LAYOUT_PLAIN) {
++      const struct util_format_channel_description *c = &desc->channel[0];
++      const bool is_signed = c->type == UTIL_FORMAT_TYPE_SIGNED;
++      enum v3d_bindless_store kind = V3D_BINDLESS_STORE_RAW32;
++      if (c->size == 16) {
++         kind = c->type == UTIL_FORMAT_TYPE_FLOAT ? V3D_BINDLESS_STORE_HALF :
++                c->pure_integer ? V3D_BINDLESS_STORE_INT16 :
++                is_signed ? V3D_BINDLESS_STORE_SNORM16 : V3D_BINDLESS_STORE_UNORM16;
++      } else if (c->size == 8) {
++         kind = c->pure_integer ? V3D_BINDLESS_STORE_INT8 :
++                is_signed ? V3D_BINDLESS_STORE_SNORM8 :
++                desc->swizzle[0] == PIPE_SWIZZLE_Z ? V3D_BINDLESS_STORE_BGRA8 :
++                V3D_BINDLESS_STORE_UNORM8;
++      } else if (c->size == 10) {
++         kind = V3D_BINDLESS_STORE_RGB10A2;
++      }
++      info[V3D_BINDLESS_STORE] = kind | MAX2(desc->block.bits / 32, 1) << 8;
++   } else if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
++      info[V3D_BINDLESS_STORE] = V3D_BINDLESS_STORE_R11G11B10 | 1 << 8;
++   } else if (format == PIPE_FORMAT_R9G9B9E5_FLOAT) {
++      info[V3D_BINDLESS_STORE] = V3D_BINDLESS_STORE_RGB9E5 | 1 << 8;
++   }
++   memcpy(desc_map + V3D_BINDLESS_INFO_OFFSET, info, sizeof info);
++}
++
+ static void
+ write_image_descriptor(struct v3dv_device *device,
+                        struct v3dv_descriptor *descriptor,
+@@ -1156,6 +1208,16 @@ write_image_descriptor(struct v3dv_device *device,
+          memcpy(plane_desc_map,
+                 iview->planes[plane].texture_shader_state[tex_state_index],
+                 sizeof(iview->planes[plane].texture_shader_state[0]));
++
++         const bool cube = tex_state_index == 0 &&
++            (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
++             iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE);
++         write_bindless_info(plane_desc_map, iview->vk.extent.width,
++                             iview->vk.extent.height, iview->vk.extent.depth,
++                             iview->vk.layer_count / (cube ? 6 : 1),
++                             iview->vk.level_count,
++                             iview->vk.image ? iview->vk.image->samples : 1,
++                             vk_format_to_pipe_format(iview->vk.view_format));
+       }
+ 
+       if (sampler && !binding_layout->immutable_samplers_offset) {
+@@ -1169,6 +1231,7 @@ write_image_descriptor(struct v3dv_device *device,
+          memcpy(plane_desc_map,
+                 sampler->sampler_state,
+                 sizeof(sampler->sampler_state));
++         write_sampler_flags(device, plane_desc_map, sampler);
+       }
+    }
+ }
+@@ -1191,7 +1254,7 @@ write_buffer_view_descriptor(struct v3dv_device *device,
+    void *desc_map = descriptor_bo_map(device, set, binding_layout, array_index);
+ 
+    if (!bview) {
+-      memset(desc_map, 0, sizeof(bview->texture_shader_state));
++      memset(desc_map, 0, V3D_BINDLESS_INFO_OFFSET + V3D_BINDLESS_INFO_SIZE);
+       v3d_X((&device->devinfo), pack_null_texture_state)(device, desc_map);
+       return;
+    }
+@@ -1199,6 +1262,8 @@ write_buffer_view_descriptor(struct v3dv_device *device,
+    memcpy(desc_map,
+           bview->texture_shader_state,
+           sizeof(bview->texture_shader_state));
++   write_bindless_info(desc_map, bview->num_elements, 1, 1, 1, 1, 1,
++                       vk_format_to_pipe_format(bview->vk_format));
+ }
+ 
+ static void
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index 388451e1..e14cc4f3 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -150,6 +150,11 @@ struct v3dv_descriptor_set_binding_layout {
+     * For mutable descriptors, this is always 1.
+     */
+    uint8_t plane_stride;
++
++   /* Shaders take descriptors of this binding by their address: it may be changed after it
++    * is bound, or it holds more than the driver can put in a uniform stream.
++    */
++   bool bindless;
+ };
+ 
+ struct v3dv_descriptor_set_layout {
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index c2c7047e..01035bbe 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -37,8 +37,23 @@
+ #include <sys/sysmacros.h>
+ #endif
+ 
++#include <dirent.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <sys/stat.h>
++#ifdef __linux__
++#include <linux/dma-heap.h>
++#include <linux/udmabuf.h>
++#endif
++
++#include "util/detect_arch.h"
+ #include "v3dv_device.h"
+ #include "v3dv_cmd_buffer.h"
++
++/* Memory in the CPU's cache: where its pages come from, and its memory type */
++#define V3DV_CACHED_HEAP "/dev/dma_heap/system"
++#define V3DV_CACHED_TYPE 1
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
+ #include "v3dv_version_dispatch.h"
+@@ -259,6 +274,9 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_extended_dynamic_state           = true,
+       .EXT_extended_dynamic_state2          = true,
+       .EXT_external_memory_dma_buf          = true,
++      .EXT_external_memory_host             = DETECT_ARCH_AARCH64 && !USE_V3D_SIMULATOR &&
++                                              access("/dev/udmabuf", R_OK | W_OK) == 0 &&
++                                              access(V3DV_CACHED_HEAP, R_OK | W_OK) == 0,
+ #ifdef V3DV_USE_WSI_PLATFORM
+       .EXT_hdr_metadata                     = true,
+ #endif
+@@ -363,20 +381,20 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .shaderStorageImageExtendedFormats = true,
+       .shaderStorageImageMultisample = false,
+       .shaderStorageImageReadWithoutFormat = true,
+-      .shaderStorageImageWriteWithoutFormat = false,
++      .shaderStorageImageWriteWithoutFormat = physical_device->devinfo.ver >= 71,
+       /* Next four features are not actually implemented yet; advertise them
+        * only under V3D_WEBGPU_OVERRIDE=1 so Dawn/WebGPU setups can claim they
+        * are available. Debug build will assert if feature is really used.
+        */
+       .shaderUniformBufferArrayDynamicIndexing = webgpu,
+-      .shaderSampledImageArrayDynamicIndexing = webgpu,
++      .shaderSampledImageArrayDynamicIndexing = webgpu || physical_device->devinfo.ver >= 71,
+       .shaderStorageBufferArrayDynamicIndexing = webgpu,
+-      .shaderStorageImageArrayDynamicIndexing = webgpu,
++      .shaderStorageImageArrayDynamicIndexing = webgpu || physical_device->devinfo.ver >= 71,
+       .shaderClipDistance = true,
+       .shaderCullDistance = false,
+       .shaderFloat16 = physical_device->devinfo.ver >= 71,
+       .shaderFloat64 = false,
+-      .shaderInt64 = false,
++      .shaderInt64 = physical_device->devinfo.ver >= 71,
+       .shaderInt16 = physical_device->devinfo.ver >= 71,
+       .shaderResourceResidency = false,
+       .shaderResourceMinLod = false,
+@@ -405,7 +423,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .variablePointers = false,
+       .protectedMemory = false,
+       .samplerYcbcrConversion = true,
+-      .shaderDrawParameters = false,
++      .shaderDrawParameters = physical_device->devinfo.ver >= 71,
+ 
+       /* Vulkan 1.2 */
+       .hostQueryReset = true,
+@@ -443,6 +461,23 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       .samplerMirrorClampToEdge = true,
+ 
++      /* Textures and storage images by an index (v3d_nir_lower_bindless.c). Not for
++       * buffers: they have addresses. descriptorIndexing itself stays off.
++       */
++      .shaderUniformTexelBufferArrayDynamicIndexing = physical_device->devinfo.ver >= 71,
++      .shaderStorageTexelBufferArrayDynamicIndexing = physical_device->devinfo.ver >= 71,
++      .shaderSampledImageArrayNonUniformIndexing = physical_device->devinfo.ver >= 71,
++      .shaderStorageImageArrayNonUniformIndexing = physical_device->devinfo.ver >= 71,
++      .shaderUniformTexelBufferArrayNonUniformIndexing = physical_device->devinfo.ver >= 71,
++      .shaderStorageTexelBufferArrayNonUniformIndexing = physical_device->devinfo.ver >= 71,
++      .descriptorBindingSampledImageUpdateAfterBind = physical_device->devinfo.ver >= 71,
++      .descriptorBindingStorageImageUpdateAfterBind = physical_device->devinfo.ver >= 71,
++      .descriptorBindingUniformTexelBufferUpdateAfterBind = physical_device->devinfo.ver >= 71,
++      .descriptorBindingStorageTexelBufferUpdateAfterBind = physical_device->devinfo.ver >= 71,
++      .descriptorBindingUpdateUnusedWhilePending = physical_device->devinfo.ver >= 71,
++      .descriptorBindingPartiallyBound = physical_device->devinfo.ver >= 71,
++      .runtimeDescriptorArray = physical_device->devinfo.ver >= 71,
++
+       /* Extended subgroup types is mandatory by Vulkan 1.2, however, it is
+        * only in effect if the implementation supports non 32-bit types, which
+        * we don't, so in practice setting it to true doesn't have any
+@@ -1203,7 +1238,7 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .pointSizeGranularity                     = v3d_point_line_granularity,
+       .lineWidthGranularity                     = v3d_point_line_granularity,
+       .strictLines                              = true,
+-      .standardSampleLocations                  = false,
++      .standardSampleLocations                  = true,
+       .optimalBufferCopyOffsetAlignment         = 32,
+       .optimalBufferCopyRowPitchAlignment       = 32,
+       .nonCoherentAtomSize                      = V3D_NON_COHERENT_ATOM_SIZE,
+@@ -1277,15 +1312,19 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .shaderRoundingModeRTZFloat32 = false,
+       .shaderRoundingModeRTZFloat64 = false,
+ 
+-      .maxPerStageDescriptorUpdateAfterBindSamplers = V3D_MAX_TEXTURE_SAMPLERS,
++      .maxPerStageDescriptorUpdateAfterBindSamplers = device->devinfo.ver >= 71 ?
++         MAX_BINDLESS_DESCRIPTORS : V3D_MAX_TEXTURE_SAMPLERS,
+       .maxPerStageDescriptorUpdateAfterBindUniformBuffers = MAX_UNIFORM_BUFFERS,
+       .maxPerStageDescriptorUpdateAfterBindStorageBuffers = MAX_STORAGE_BUFFERS,
+-      .maxPerStageDescriptorUpdateAfterBindSampledImages = MAX_SAMPLED_IMAGES,
+-      .maxPerStageDescriptorUpdateAfterBindStorageImages = MAX_STORAGE_IMAGES,
++      .maxPerStageDescriptorUpdateAfterBindSampledImages = device->devinfo.ver >= 71 ?
++         MAX_BINDLESS_DESCRIPTORS : MAX_SAMPLED_IMAGES,
++      .maxPerStageDescriptorUpdateAfterBindStorageImages = device->devinfo.ver >= 71 ?
++         MAX_BINDLESS_DESCRIPTORS : MAX_STORAGE_IMAGES,
+       .maxPerStageDescriptorUpdateAfterBindInputAttachments = MAX_INPUT_ATTACHMENTS,
+-      .maxPerStageUpdateAfterBindResources = max_per_stage_resources,
++      .maxPerStageUpdateAfterBindResources = device->devinfo.ver >= 71 ?
++         MAX_BINDLESS_DESCRIPTORS : max_per_stage_resources,
+       .maxDescriptorSetUpdateAfterBindSamplers =
+-          V3DV_SUPPORTED_SHADER_STAGES * V3D_MAX_TEXTURE_SAMPLERS,
++          device->devinfo.ver >= 71 ? MAX_BINDLESS_DESCRIPTORS : V3DV_SUPPORTED_SHADER_STAGES * V3D_MAX_TEXTURE_SAMPLERS,
+       .maxDescriptorSetUpdateAfterBindUniformBuffers =
+           V3DV_SUPPORTED_SHADER_STAGES * MAX_UNIFORM_BUFFERS,
+       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = MAX_DYNAMIC_UNIFORM_BUFFERS,
+@@ -1293,11 +1332,18 @@ get_device_properties(const struct v3dv_physical_device *device,
+           V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_BUFFERS,
+       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = MAX_DYNAMIC_STORAGE_BUFFERS,
+       .maxDescriptorSetUpdateAfterBindSampledImages =
+-          V3DV_SUPPORTED_SHADER_STAGES * MAX_SAMPLED_IMAGES,
++          device->devinfo.ver >= 71 ? MAX_BINDLESS_DESCRIPTORS : V3DV_SUPPORTED_SHADER_STAGES * MAX_SAMPLED_IMAGES,
+       .maxDescriptorSetUpdateAfterBindStorageImages =
+-          V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_IMAGES,
++          device->devinfo.ver >= 71 ? MAX_BINDLESS_DESCRIPTORS : V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_IMAGES,
+       .maxDescriptorSetUpdateAfterBindInputAttachments = MAX_INPUT_ATTACHMENTS,
+ 
++      .maxUpdateAfterBindDescriptorsInAllPools =
++         device->devinfo.ver >= 71 ? 4 * MAX_BINDLESS_DESCRIPTORS : 0,
++      .shaderSampledImageArrayNonUniformIndexingNative = false,
++      .shaderStorageImageArrayNonUniformIndexingNative = false,
++
++      .minImportedHostPointerAlignment = getpagesize(),
++
+       /* V3D doesn't support min/max filtering */
+       .filterMinmaxSingleComponentFormats = false,
+       .filterMinmaxImageComponentMapping = false,
+@@ -1637,6 +1683,21 @@ create_physical_device(struct v3dv_instance *instance,
+       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mem->memoryTypes[0].heapIndex = 0;
+ 
++   /* The kernel maps its own BOs write-combined, which the CPU reads slowly. Pages of
++    * a dma-heap or of a memfd keep the CPU's cache, which the GPU doesn't snoop: we
++    * clean it in vkFlushMappedMemoryRanges and vkInvalidateMappedMemoryRanges.
++    */
++#if DETECT_ARCH_AARCH64 && !USE_V3D_SIMULATOR
++   if (access(V3DV_CACHED_HEAP, R_OK | W_OK) == 0) {
++      mem->memoryTypeCount = 2;
++      mem->memoryTypes[V3DV_CACHED_TYPE].propertyFlags =
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      mem->memoryTypes[V3DV_CACHED_TYPE].heapIndex = 0;
++   }
++#endif
++
+    device->merge_jobs = !V3D_DBG(NO_MERGE_JOBS);
+ 
+    device->drm_syncobj_type = vk_drm_syncobj_get_type(device->render_fd);
+@@ -2399,9 +2460,198 @@ device_free_wsi_dumb(int32_t display_fd, int32_t dumb_handle)
+    }
+ }
+ 
++static VkResult
++device_import_bo(struct v3dv_device *device,
++                 const VkAllocationCallbacks *pAllocator,
++                 int fd, uint64_t size,
++                 struct v3dv_bo **bo,
++                 VkObjectType obj_type,
++                 uint64_t obj_handle);
++
++/* Writes the lines of the range back to memory and drops them */
++static void
++clean_cache(const void *start, size_t size)
++{
++#if DETECT_ARCH_AARCH64
++   uint64_t ctr;
++   __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++   const uintptr_t line = 4u << ((ctr >> 16) & 0xf);
++   const uintptr_t end = (uintptr_t)start + size;
++
++   for (uintptr_t at = (uintptr_t)start & ~(line - 1); at < end; at += line)
++      __asm__ volatile("dc civac, %0" : : "r"(at) : "memory");
++   __asm__ volatile("dsb sy" : : : "memory");
++#endif
++}
++
++static VkResult
++device_alloc_cached(struct v3dv_device *device,
++                    const VkAllocationCallbacks *pAllocator,
++                    struct v3dv_device_memory *mem,
++                    VkDeviceSize size)
++{
++   struct dma_heap_allocation_data heap = {
++      .len = align64(size, getpagesize()),
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int heap_fd = open(V3DV_CACHED_HEAP, O_RDWR | O_CLOEXEC);
++   if (heap_fd < 0)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   int ret = v3d_ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap);
++   close(heap_fd);
++   if (ret)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   void *map = mmap(NULL, heap.len, PROT_READ | PROT_WRITE, MAP_SHARED, heap.fd, 0);
++   VkResult result = map == MAP_FAILED ? VK_ERROR_OUT_OF_HOST_MEMORY :
++      device_import_bo(device, pAllocator, heap.fd, heap.len, &mem->bo,
++                       VK_OBJECT_TYPE_DEVICE_MEMORY,
++                       vk_object_to_u64_handle(&mem->vk.base));
++   close(heap.fd);
++   if (result != VK_SUCCESS) {
++      if (map != MAP_FAILED)
++         munmap(map, heap.len);
++      return result == VK_ERROR_OUT_OF_HOST_MEMORY ? result : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   mem->bo->map = map;
++   mem->bo->map_size = heap.len;
++   mem->cached = true;
++   return VK_SUCCESS;
++}
++
++/* The file behind [ptr, ptr + size) where it is one shared mapping of a memfd this
++ * process holds: the kernel makes a dma-buf of such pages, not of others.
++ */
++static int
++find_memfd(const void *ptr, uint64_t size, uint64_t *offset)
++{
++   FILE *maps = fopen("/proc/self/maps", "re");
++   if (!maps)
++      return -1;
++
++   const uint64_t start = (uintptr_t)ptr;
++   uint64_t reached = start, inode = 0;
++   unsigned major = 0, minor = 0;
++   char line[512];
++   while (reached < start + size && fgets(line, sizeof(line), maps)) {
++      uint64_t lo, hi, off, ino;
++      unsigned maj, min;
++      char perms[8];
++      if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %7s %" SCNx64 " %x:%x %" SCNu64,
++                 &lo, &hi, perms, &off, &maj, &min, &ino) != 7 || hi <= reached)
++         continue;
++      if (lo > reached || perms[3] != 's' || !ino)
++         break;
++      if (reached == start) {
++         *offset = off + (start - lo);
++         inode = ino;
++         major = maj;
++         minor = min;
++      } else if (ino != inode || maj != major || min != minor ||
++                 off + (reached - lo) != *offset + (reached - start)) {
++         break;
++      }
++      reached = hi;
++   }
++   fclose(maps);
++   if (reached < start + size)
++      return -1;
++
++   int found = -1;
++   DIR *dir = opendir("/proc/self/fd");
++   struct dirent *entry;
++   while (dir && found < 0 && (entry = readdir(dir))) {
++      char *end;
++      long fd = strtol(entry->d_name, &end, 10);
++      struct stat st;
++      if (*end || end == entry->d_name || fstat(fd, &st) || st.st_ino != inode ||
++          major(st.st_dev) != major || minor(st.st_dev) != minor)
++         continue;
++      int seals = fcntl(fd, F_GET_SEALS);
++      if (seals < 0 || (seals & F_SEAL_WRITE))
++         continue;
++      /* udmabuf asks for a file that can't shrink */
++      if (!(seals & F_SEAL_SHRINK) && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK))
++         continue;
++      found = fd;
++   }
++   if (dir)
++      closedir(dir);
++   return found;
++}
++
++static VkResult
++device_import_host(struct v3dv_device *device,
++                   const VkAllocationCallbacks *pAllocator,
++                   struct v3dv_device_memory *mem,
++                   void *ptr, uint64_t size)
++{
++   const uint64_t page = getpagesize();
++   uint64_t offset;
++   if ((uintptr_t)ptr % page || size % page)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   int memfd = find_memfd(ptr, size, &offset);
++   if (memfd < 0) {
++      mesa_logw("host memory %p of %" PRIu64 " bytes: no memfd that can be sealed is behind it",
++                ptr, size);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   /* The TFU and the uniform fetch read a little past the end: give them a page
++    * that nobody else uses, so buffers need no padding there.
++    */
++   int pad = memfd_create("v3dv-pad", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++   int maker = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++   int fd = -1;
++   if (pad >= 0 && maker >= 0 && !ftruncate(pad, page) &&
++       !fcntl(pad, F_ADD_SEALS, F_SEAL_SHRINK)) {
++      struct {
++         struct udmabuf_create_list head;
++         struct udmabuf_create_item item[2];
++      } list = {
++         .head = { .flags = UDMABUF_FLAGS_CLOEXEC, .count = 2 },
++         .item = {
++            { .memfd = memfd, .offset = offset, .size = size },
++            { .memfd = pad, .offset = 0, .size = page },
++         },
++      };
++      fd = v3d_ioctl(maker, UDMABUF_CREATE_LIST, &list);
++   }
++   if (fd < 0)
++      mesa_logw("host memory of %" PRIu64 " bytes: no dma-buf: %s", size, strerror(errno));
++   if (pad >= 0)
++      close(pad);
++   if (maker >= 0)
++      close(maker);
++   if (fd < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   VkResult result = device_import_bo(device, pAllocator, fd, size + page, &mem->bo,
++                                      VK_OBJECT_TYPE_DEVICE_MEMORY,
++                                      vk_object_to_u64_handle(&mem->vk.base));
++   close(fd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   mem->bo->map = ptr;
++   mem->bo->map_size = mem->bo->size;
++   mem->cached = true;
++   mem->is_host_import = true;
++   return VK_SUCCESS;
++}
++
+ static void
+ device_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
++   if (mem->cached) {
++      if (!mem->is_host_import)
++         munmap(mem->bo->map, mem->bo->map_size);
++      mem->bo->map = NULL;
++      mem->bo->map_size = 0;
++   }
++
+    /* If this memory allocation was for WSI, then we need to use the
+     * display device to free the allocated dumb BO.
+     */
+@@ -2418,7 +2668,8 @@ static void
+ device_unmap(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
+    assert(mem && mem->bo->map && mem->bo->map_size > 0);
+-   v3dv_bo_unmap(device, mem->bo);
++   if (!mem->cached)
++      v3dv_bo_unmap(device, mem->bo);
+ }
+ 
+ static VkResult
+@@ -2649,10 +2900,13 @@ v3dv_AllocateMemory(VkDevice _device,
+    assert(pAllocateInfo->memoryTypeIndex < pdevice->memory.memoryTypeCount);
+    mem->type = &pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex];
+    mem->is_for_wsi = false;
++   mem->cached = false;
++   mem->is_host_import = false;
+ 
+    const struct wsi_memory_allocate_info *wsi_info = NULL;
+    const VkImportMemoryFdInfoKHR *fd_info = NULL;
+    const VkMemoryAllocateFlagsInfo *flags_info = NULL;
++   const VkImportMemoryHostPointerInfoEXT *host_info = NULL;
+    vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
+       switch ((unsigned)sType) {
+       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
+@@ -2664,6 +2918,9 @@ v3dv_AllocateMemory(VkDevice _device,
+       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
+          flags_info = ext;
+          break;
++      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
++         host_info = ext;
++         break;
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+          /* We don't have particular optimizations associated with memory
+           * allocations that won't be suballocated to multiple resources.
+@@ -2709,6 +2966,12 @@ v3dv_AllocateMemory(VkDevice _device,
+ #else
+       result = VK_ERROR_FEATURE_NOT_PRESENT;
+ #endif
++   } else if (host_info && host_info->handleType) {
++      assert(host_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
++      result = device_import_host(device, pAllocator, mem, host_info->pHostPointer,
++                                  pAllocateInfo->allocationSize);
++   } else if (pAllocateInfo->memoryTypeIndex == V3DV_CACHED_TYPE) {
++      result = device_alloc_cached(device, pAllocator, mem, alloc_size);
+    } else {
+       result = device_alloc(device, mem, alloc_size);
+    }
+@@ -2786,11 +3049,41 @@ v3dv_UnmapMemory2KHR(VkDevice _device,
+    return VK_SUCCESS;
+ }
+ 
++static void
++clean_ranges(uint32_t count, const VkMappedMemoryRange *ranges)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      V3DV_FROM_HANDLE(v3dv_device_memory, mem, ranges[i].memory);
++      if (!mem->cached)
++         continue;
++      const uint64_t whole = mem->is_host_import ? mem->bo->size - getpagesize() : mem->bo->size;
++      const uint64_t left = whole - MIN2(ranges[i].offset, whole);
++      clean_cache((const uint8_t *)mem->bo->map + ranges[i].offset, MIN2(ranges[i].size, left));
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
++                                       VkExternalMemoryHandleTypeFlagBits handleType,
++                                       const void *pHostPointer,
++                                       VkMemoryHostPointerPropertiesEXT *pProperties)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       device->pdevice->memory.memoryTypeCount <= V3DV_CACHED_TYPE)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   pProperties->memoryTypeBits = 1 << V3DV_CACHED_TYPE;
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_FlushMappedMemoryRanges(VkDevice _device,
+                              uint32_t memoryRangeCount,
+                              const VkMappedMemoryRange *pMemoryRanges)
+ {
++   clean_ranges(memoryRangeCount, pMemoryRanges);
+    return VK_SUCCESS;
+ }
+ 
+@@ -2799,6 +3092,7 @@ v3dv_InvalidateMappedMemoryRanges(VkDevice _device,
+                                   uint32_t memoryRangeCount,
+                                   const VkMappedMemoryRange *pMemoryRanges)
+ {
++   clean_ranges(memoryRangeCount, pMemoryRanges);
+    return VK_SUCCESS;
+ }
+ 
+@@ -3075,6 +3369,13 @@ v3dv_buffer_init(struct v3dv_device *device,
+    buffer->size = pCreateInfo->size;
+    buffer->usage = vk_buffer_usage_flags(pCreateInfo);
+    buffer->alignment = alignment;
++
++   const VkExternalMemoryBufferCreateInfo *external =
++      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   buffer->is_host_import = external && external->handleTypes ==
++                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   buffer->memory_types = buffer->is_host_import ?
++      1 << V3DV_CACHED_TYPE : (1 << device->pdevice->memory.memoryTypeCount) - 1;
+ }
+ 
+ static void
+@@ -3096,9 +3397,11 @@ get_buffer_memory_requirements(struct v3dv_buffer *buffer,
+     * V3D_TFU_READAHEAD padding.
+     */
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+-      .memoryTypeBits = 0x1,
++      .memoryTypeBits = buffer->memory_types,
+       .alignment = buffer->alignment,
+-      .size = align64(buffer->size + V3D_TFU_READAHEAD_SIZE, buffer->alignment),
++      /* An import of host memory brings its own padding, see device_import_host */
++      .size = align64(buffer->size + (buffer->is_host_import ? 0 : V3D_TFU_READAHEAD_SIZE),
++                      buffer->alignment),
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 5092e014..b5e3b572 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -405,6 +405,13 @@ struct v3dv_device_memory {
+    const VkMemoryType *type;
+    bool is_for_wsi;
+    bool is_for_device_address;
++
++   /* Pages in the CPU's cache, which the GPU does not see: flushed and
++    * invalidated by the application. The map lives as long as the memory.
++    */
++   bool cached;
++   /* Those pages are the application's (VK_EXT_external_memory_host) */
++   bool is_host_import;
+ };
+ 
+ uint32_t v3dv_physical_device_vendor_id(const struct v3dv_physical_device *dev);
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 69419327..2d847c6d 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -189,7 +189,8 @@ image_format_plane_features(struct v3dv_physical_device *pdevice,
+    if (tiling != VK_IMAGE_TILING_LINEAR) {
+       if (desc->layout == UTIL_FORMAT_LAYOUT_PLAIN && desc->is_array) {
+          flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+-                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
++                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
++                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+          if (desc->nr_channels == 1 && vk_format_is_int(vk_format))
+             flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+       } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+@@ -199,7 +200,8 @@ image_format_plane_features(struct v3dv_physical_device *pdevice,
+                  vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+          /* To comply with shaderStorageImageExtendedFormats */
+          flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+-                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
++                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
++                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+       }
+    }
+ 
+@@ -319,7 +321,8 @@ buffer_format_features(VkFormat vk_format, const struct v3dv_format *v3dv_format
+           */
+          flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                   VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+-                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
++                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
++                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+       }
+    } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+               vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
+@@ -850,6 +853,16 @@ v3dv_GetPhysicalDeviceExternalBufferProperties(
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       pExternalBufferProperties->externalMemoryProperties = prime_fd_props;
+       return;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: {
++      V3DV_FROM_HANDLE(v3dv_physical_device, pdevice, physicalDevice);
++      pExternalBufferProperties->externalMemoryProperties =
++         (VkExternalMemoryProperties) {
++            .externalMemoryFeatures = pdevice->memory.memoryTypeCount > 1 ?
++                                      VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : 0,
++            .compatibleHandleTypes = pExternalBufferInfo->handleType,
++         };
++      return;
++   }
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
+       vk_android_get_ahb_buffer_properties(
+          physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index 2960683c..2e53b9ce 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -219,6 +219,12 @@ struct v3dv_buffer {
+    VkBufferUsageFlagBits2KHR usage;
+    uint32_t alignment;
+ 
++   /* The memory types it can be bound to, and whether it is made for host memory
++    * the application imports.
++    */
++   uint32_t memory_types;
++   bool is_host_import;
++
+    struct v3dv_device_memory *mem;
+    VkDeviceSize mem_offset;
+ };
+diff --git a/src/broadcom/vulkan/v3dv_limits.h b/src/broadcom/vulkan/v3dv_limits.h
+index 8be626ba..51dd00b9 100644
+--- a/src/broadcom/vulkan/v3dv_limits.h
++++ b/src/broadcom/vulkan/v3dv_limits.h
+@@ -51,6 +51,11 @@
+ #define MAX_STORAGE_IMAGES 4
+ #define MAX_INPUT_ATTACHMENTS 4
+ 
++/* Textures, storage images and samplers a set can hold when shaders take them by an index:
++ * 64 bytes of GPU memory each, nothing else limits them.
++ */
++#define MAX_BINDLESS_DESCRIPTORS (1 << 20)
++
+ #define MAX_UNIFORM_BUFFERS 16
+ #define MAX_INLINE_UNIFORM_BUFFERS 4
+ #define MAX_INLINE_UNIFORM_BLOCK_SIZE 4096
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index dbe8088b..2528844e 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -361,6 +361,51 @@ lower_tlb_input_attachments(nir_shader *nir, struct v3dv_subpass *subpass)
+                               nir_metadata_control_flow, subpass);
+ }
+ 
++/* An indirect draw's first vertex is in the buffer the GPU reads the draw from */
++static bool
++lower_first_vertex(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_first_vertex)
++      return false;
++
++   b->cursor = nir_before_impl(b->impl);
++   nir_def *addr = nir_load_first_vertex_addr_v3d(b);
++   nir_def *read, *value;
++   nir_if *indirect = nir_push_if(b, nir_ine_imm(b, addr, 0));
++   {
++      read = nir_load_global_2x32(b, 1, 32, nir_vec2(b, addr, nir_imm_int(b, 0)),
++                                  .align_mul = 4, .access = ACCESS_NON_WRITEABLE);
++   }
++   nir_push_else(b, indirect);
++   {
++      value = nir_load_first_vertex(b);
++   }
++   nir_pop_if(b, indirect);
++   nir_def *res = nir_if_phi(b, read, value);
++   nir_def_rewrite_uses(&intr->def, res);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++/* Push constants come from the uniform stream, 32 bits at a time */
++static bool
++lower_push_constant_64(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_push_constant || intr->def.bit_size != 64)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *res[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < intr->def.num_components; i++) {
++      nir_def *half = nir_load_push_constant(b, 2, 32, intr->src[0].ssa,
++                                             .base = nir_intrinsic_base(intr) + 8 * i,
++                                             .range = 8);
++      res[i] = nir_pack_64_2x32(b, half);
++   }
++   nir_def_replace(&intr->def, nir_vec(b, res, intr->def.num_components));
++   return true;
++}
++
+ static void
+ preprocess_nir(nir_shader *nir)
+ {
+@@ -423,6 +468,15 @@ preprocess_nir(nir_shader *nir)
+             nir_var_mem_global,
+             nir_address_format_2x32bit_global);
+ 
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_first_vertex,
++               nir_metadata_none, NULL);
++   }
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant_64,
++            nir_metadata_control_flow, NULL);
++   NIR_PASS(_, nir, nir_lower_int64);
++   v3d_optimize_nir(NULL, nir);
++
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+ 
+    /* Lower a bunch of stuff */
+@@ -806,6 +860,73 @@ lower_tex_src(nir_builder *b,
+    return sampler_is_32b;
+ }
+ 
++/* Descriptors by address (bindless): see v3d_nir_lower_bindless.c */
++
++static const struct v3dv_descriptor_set_binding_layout *
++deref_binding(nir_deref_instr *deref, struct lower_pipeline_layout_state *state,
++              bool *dynamic, unsigned *set)
++{
++   *dynamic = false;
++   while (deref->deref_type != nir_deref_type_var) {
++      if (!nir_src_is_const(deref->arr.index))
++         *dynamic = true;
++      deref = nir_def_as_deref(deref->parent.ssa);
++   }
++   *set = deref->var->data.descriptor_set;
++   return &state->layout->set[*set].layout->binding[deref->var->data.binding];
++}
++
++static bool
++deref_is_bindless(nir_deref_instr *deref, struct lower_pipeline_layout_state *state)
++{
++   bool dynamic;
++   unsigned set;
++   const struct v3dv_descriptor_set_binding_layout *layout =
++      deref_binding(deref, state, &dynamic, &set);
++   return state->pipeline->device->devinfo.ver >= 71 && (layout->bindless || dynamic);
++}
++
++static nir_def *
++bindless_address(nir_builder *b, nir_deref_instr *deref,
++                 struct lower_pipeline_layout_state *state, bool is_sampler, uint8_t plane)
++{
++   const struct v3d_device_info *devinfo = &state->pipeline->device->devinfo;
++   bool dynamic;
++   unsigned set;
++   const struct v3dv_descriptor_set_binding_layout *layout =
++      deref_binding(deref, state, &dynamic, &set);
++   const uint32_t size = v3d_X(devinfo, descriptor_bo_size)(layout->type);
++   nir_def *index = nir_imm_int(b, 0);
++   unsigned elements = 1;
++
++   while (deref->deref_type != nir_deref_type_var) {
++      nir_deref_instr *parent = nir_def_as_deref(deref->parent.ssa);
++      index = nir_iadd(b, index, nir_imul_imm(b, nir_u2u32(b, deref->arr.index.ssa), elements));
++      elements *= MAX2(glsl_get_length(parent->type), 1);
++      deref = parent;
++   }
++   index = nir_umin(b, index, nir_imm_int(b, MAX2(layout->array_size, 1) - 1));
++
++   uint32_t offset = layout->descriptor_offset;
++   if (layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++      offset += is_sampler ? v3d_X(devinfo, combined_image_sampler_sampler_state_offset)(plane) :
++                             v3d_X(devinfo, combined_image_sampler_texture_state_offset)(plane);
++   }
++   nir_def *addr = nir_iadd(b, nir_load_desc_set_address_v3d(b, .desc_set = set),
++                            nir_iadd_imm(b, nir_imul_imm(b, index, size * layout->plane_stride),
++                                         offset));
++   if (is_sampler) {
++      /* bits of the sampler for the TMU's parameter: the address leaves them free */
++      nir_def *flags =
++         nir_load_global_2x32(b, 1, 32,
++                              nir_vec2(b, nir_iadd_imm(b, addr, V3D_BINDLESS_SAMPLER_FLAGS_OFFSET),
++                                       nir_imm_int(b, 0)),
++                              .align_mul = 4, .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
++      addr = nir_ior(b, addr, flags);
++   }
++   return addr;
++}
++
+ static bool
+ lower_sampler(nir_builder *b,
+               nir_tex_instr *instr,
+@@ -816,6 +937,29 @@ lower_sampler(nir_builder *b,
+    int texture_idx =
+       nir_tex_instr_src_index(instr, nir_tex_src_texture_deref);
+ 
++   const int both[2] = { texture_idx,
++                         nir_tex_instr_src_index(instr, nir_tex_src_sampler_deref) };
++   bool bindless = false;
++   for (unsigned i = 0; i < 2; i++) {
++      if (both[i] >= 0)
++         bindless |= deref_is_bindless(nir_src_as_deref(instr->src[both[i]].src), state);
++   }
++   if (bindless) {
++      const uint8_t plane = tex_instr_get_and_remove_plane_src(instr);
++      for (unsigned i = 0; i < 2; i++) {
++         const int at = nir_tex_instr_src_index(instr, i ? nir_tex_src_sampler_deref :
++                                                           nir_tex_src_texture_deref);
++         if (at < 0)
++            continue;
++         nir_def *addr = bindless_address(b, nir_src_as_deref(instr->src[at].src), state, i, plane);
++         nir_src_rewrite(&instr->src[at].src, addr);
++         instr->src[at].src_type = i ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
++      }
++      instr->texture_index = 0;
++      instr->sampler_index = 0;
++      return true;
++   }
++
+    if (texture_idx >= 0)
+       sampler_is_32b = lower_tex_src(b, instr, texture_idx, state);
+ 
+@@ -853,6 +997,14 @@ lower_image_deref(nir_builder *b,
+    unsigned array_elements = 1;
+    unsigned base_index = 0;
+ 
++   if (deref_is_bindless(deref, state) ||
++       (instr->intrinsic == nir_intrinsic_image_deref_store &&
++        nir_intrinsic_format(instr) == PIPE_FORMAT_NONE)) {
++      nir_rewrite_image_intrinsic(instr, bindless_address(b, deref, state, false, 0),
++                                  nir_image_intrinsic_type_default);
++      return;
++   }
++
+    while (deref->deref_type != nir_deref_type_var) {
+       nir_deref_instr *parent =
+          nir_def_as_deref(deref->parent.ssa);
+@@ -1895,6 +2047,12 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+    NIR_PASS(_, p_stage->nir, lower_pipeline_layout_info, pipeline, layout,
+             &needs_default_sampler_state);
+ 
++   const nir_lower_non_uniform_access_options non_uniform = {
++      .types = nir_lower_non_uniform_texture_access | nir_lower_non_uniform_image_access |
++               nir_lower_non_uniform_texture_query | nir_lower_non_uniform_image_query,
++   };
++   NIR_PASS(_, p_stage->nir, nir_lower_non_uniform_access, &non_uniform);
++
+    /* If in the end we didn't need to use the default sampler states and the
+     * shader doesn't need any other samplers, get rid of them so we can
+     * recognize that this program doesn't use any samplers at all.
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 385638a0..46a03b1a 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -615,4 +615,12 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline_cache, base, VkPipelineCache,
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline_layout, base, VkPipelineLayout,
+                                VK_OBJECT_TYPE_PIPELINE_LAYOUT)
+ 
++static inline bool
++v3dv_pipeline_uses_draw_params(const struct v3dv_pipeline *pipeline)
++{
++   const struct v3dv_pipeline_shared_data *data = pipeline->shared_data;
++   return data->variants[BROADCOM_SHADER_VERTEX]->prog_data.vs->uses_draw_params ||
++          data->variants[BROADCOM_SHADER_VERTEX_BIN]->prog_data.vs->uses_draw_params;
++}
++
+ #endif /* V3DV_PIPELINE_H */
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index e290da83..b741a925 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -1253,6 +1253,17 @@ v3dv_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                                               firstQuery, queryCount,
+                                               dst, (uint32_t) dstOffset,
+                                               (uint32_t) stride, flags);
++   } else if (dst->mem->cached && queryCount > 0) {
++      const VkDeviceSize size = MIN2((VkDeviceSize)stride * queryCount, dst->size - dstOffset);
++      struct v3dv_buffer *copy = v3dv_cmd_buffer_shadow(cmd_buffer, size);
++      v3dv_return_if_oom(cmd_buffer, NULL);
++      /* what no query writes stays as it was */
++      v3dv_cmd_buffer_copy_shadow(cmd_buffer, copy, 0, dst, dstOffset, size);
++      cmd_buffer_emit_copy_query_pool_results_cpu(cmd_buffer, pool,
++                                                  firstQuery, queryCount,
++                                                  copy, 0,
++                                                  (uint32_t) stride, flags);
++      v3dv_cmd_buffer_copy_shadow(cmd_buffer, dst, dstOffset, copy, 0, size);
+    } else {
+       cmd_buffer_emit_copy_query_pool_results_cpu(cmd_buffer, pool,
+                                                   firstQuery, queryCount,
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index b83128ca..86b47297 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -690,22 +690,6 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
+    return VK_SUCCESS;
+ }
+ 
+-static inline void
+-job_add_device_address_bos(struct v3dv_job *job, struct v3dv_queue *queue)
+-{
+-   if (!job->uses_buffer_device_address)
+-      return;
+-
+-   struct v3dv_device *device = queue->device;
+-
+-   mtx_lock(&device->queue_mutex);
+-   util_dynarray_foreach(&device->device_address_bo_list,
+-                         struct v3dv_bo *, bo) {
+-      v3dv_job_add_bo(job, *bo);
+-   }
+-   mtx_unlock(&device->queue_mutex);
+-}
+-
+ static VkResult
+ handle_cl_job(struct v3dv_queue *queue,
+               struct v3dv_job *job,
+@@ -747,7 +731,12 @@ handle_cl_job(struct v3dv_queue *queue,
+     * buffers flagged with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+     * are included.
+     */
+-   job_add_device_address_bos(job, queue);
++   /* Memory used by its address is not listed: the kernel keeps every BO in the
++    * GPU's page table until it is closed, and the application may not free
++    * memory a job uses. Listing it made a job fail with ENOENT where another
++    * thread freed a memory the job didn't use, and locked every BO there is on
++    * each submit.
++    */
+ 
+    submit.bo_handle_count = job->bo_count;
+    uint32_t *bo_handles =
+@@ -890,7 +879,6 @@ handle_csd_job(struct v3dv_queue *queue,
+     * buffers flagged with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+     * are included.
+     */
+-   job_add_device_address_bos(job, queue);
+ 
+    submit->bo_handle_count = job->bo_count;
+    uint32_t *bo_handles =
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 710db5df..63bb2f66 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -616,6 +616,16 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+        * so when multiview is enabled, we always set the number of layers
+        * from the subpass view mask.
+        */
++      case QUNIFORM_DESC_SET_ADDR: {
++         struct v3dv_descriptor_set *set =
++            v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline)->descriptor_sets[data];
++         struct v3dv_bo *bo = set ? set->pool->bo : NULL;
++         cl_aligned_u32(&uniforms, bo ? bo->offset + set->base_offset : 0);
++         if (bo && !state_bo_in_list(&state_bos, bo))
++            state_bos.states[state_bos.count++] = bo;
++         break;
++      }
++
+       case QUNIFORM_FB_LAYERS: {
+          const struct v3dv_cmd_buffer_state *state = &job->cmd_buffer->state;
+          const uint32_t view_mask =
+@@ -671,6 +681,14 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, pipeline->spill.size_per_thread);
+          break;
+ 
++      case QUNIFORM_FIRST_VERTEX:
++         cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex);
++         break;
++
++      case QUNIFORM_FIRST_VERTEX_ADDR:
++         cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex_addr);
++         break;
++
+       case QUNIFORM_DRAW_ID:
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.draw_id);
+          break;
+diff --git a/src/broadcom/vulkan/v3dvx_descriptor_set.c b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+index 703b4801..da8d4d78 100644
+--- a/src/broadcom/vulkan/v3dvx_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+@@ -28,6 +28,10 @@
+ #include "broadcom/cle/v3dx_pack.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+ 
++/* The texture state, then what a shader has to know when it takes the descriptor by an index */
++#define TEXTURE_DESCRIPTOR_SIZE \
++   (cl_aligned_packet_length(TEXTURE_SHADER_STATE, 32) + V3D_BINDLESS_INFO_SIZE)
++
+ /*
+  * Returns how much space a given descriptor type needs on a bo (GPU
+  * memory).
+@@ -39,14 +43,13 @@ v3dX(descriptor_bo_size)(VkDescriptorType type)
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+       return cl_aligned_packet_length(SAMPLER_STATE, 32);
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+-      return cl_aligned_packet_length(SAMPLER_STATE, 32) +
+-         cl_aligned_packet_length(TEXTURE_SHADER_STATE, 32);
++      return cl_aligned_packet_length(SAMPLER_STATE, 32) + TEXTURE_DESCRIPTOR_SIZE;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+-      return cl_aligned_packet_length(TEXTURE_SHADER_STATE, 32);
++      return TEXTURE_DESCRIPTOR_SIZE;
+    default:
+       return 0;
+    }
+@@ -97,6 +100,5 @@ v3dX(combined_image_sampler_texture_state_offset)(uint8_t plane)
+ uint32_t
+ v3dX(combined_image_sampler_sampler_state_offset)(uint8_t plane)
+ {
+-   return v3dX(combined_image_sampler_texture_state_offset)(plane) +
+-      cl_aligned_packet_length(TEXTURE_SHADER_STATE, 32);
++   return v3dX(combined_image_sampler_texture_state_offset)(plane) + TEXTURE_DESCRIPTOR_SIZE;
+ }
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index e17994aa..84ad9cea 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -285,6 +285,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_rasterization_stream:
+    case nir_intrinsic_load_num_vertices:
+    case nir_intrinsic_load_fb_layers_v3d:
++   case nir_intrinsic_load_desc_set_address_v3d:
++   case nir_intrinsic_load_first_vertex_addr_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_tcs_tess_levels_to_tes_amd:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 342c74f8..8068985a 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2522,6 +2522,12 @@ store("tlb_sample_color_v3d", [1], [BASE, COMPONENT, SRC_TYPE], [])
+ # the target framebuffer
+ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# The GPU address of the bound descriptor set DESC_SET, for descriptors taken by an index
++intrinsic("load_first_vertex_addr_v3d", dest_comp=1, bit_sizes=[32],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++intrinsic("load_desc_set_address_v3d", dest_comp=1, bit_sizes=[32],
++          indices=[DESC_SET], flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # V3D-specific intrinsic to load W coordinate from the fragment shader payload
+ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
+diff --git a/src/compiler/nir/nir_opt_preamble.c b/src/compiler/nir/nir_opt_preamble.c
+index 3f982900..1fc774d0 100644
+--- a/src/compiler/nir/nir_opt_preamble.c
++++ b/src/compiler/nir/nir_opt_preamble.c
+@@ -168,6 +168,8 @@ can_move_intrinsic(nir_intrinsic_instr *instr, opt_preamble_ctx *ctx)
+    case nir_intrinsic_load_line_width:
+    case nir_intrinsic_load_aa_line_width:
+    case nir_intrinsic_load_fb_layers_v3d:
++   case nir_intrinsic_load_desc_set_address_v3d:
++   case nir_intrinsic_load_first_vertex_addr_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_sample_positions_pan:

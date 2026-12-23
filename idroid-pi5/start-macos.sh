@@ -14,11 +14,12 @@ GPU_MODE="${GPU_MODE:-hybrid}"; GPU_MODE="${GPU_MODE%$'\r'}"
 SCREEN="${SCREEN:-2560x1440@220}"; SCREEN="${SCREEN%$'\r'}"
 [[ "$SCREEN" =~ ^[0-9]{3,4}x[0-9]{3,4}(@[0-9]{3})?$ ]] || { echo "bad SCREEN '$SCREEN', using 1920x1080@160"; SCREEN=1920x1080@160; }
 
-pkill -f 'bash -c.*malum_gpud' 2>/dev/null || true  # its restart loop first
+pkill -f 'bash -c.*malum_gpud' 2>/dev/null || true  # the restart loops first
+pkill -f 'bash -c.*gpu-host ended' 2>/dev/null || true
 for p in /proc/[0-9]*; do
   exe=$(readlink -f "$p/exe" 2>/dev/null || true)
   case "$exe" in
-    /usr/local/bin/ikernel*|/opt/idroid/gpu/bin/gpu-host*|/opt/idroid/malum_gpud*)
+    /usr/local/bin/ikernel*|/opt/idroid/gpu/bin/gpu-host*|/opt/idroid/gpu-host*|/opt/idroid/malum_gpud*)
       kill -9 "${p#/proc/}" 2>/dev/null || true
       ;;
   esac
@@ -239,6 +240,11 @@ os.replace(note + ".new", note)
 print("checks:", put(words, True), "of", len(words), "instructions in the system libraries are plain now")
 PYEOF
 
+# WebKit writes an instruction the Pi 5 has not into the code it makes from JavaScript (pages stayed white; with ikernel doing it
+# in software, loops ran 200 times slower). WEBKIT_PLAIN=off in idroid.txt puts the original back.
+WEBKIT_PLAIN="${WEBKIT_PLAIN:-on}"; WEBKIT_PLAIN="${WEBKIT_PLAIN%$'\r'}"
+[ -f /opt/idroid/webkit-plain.py ] && { python3 /opt/idroid/webkit-plain.py $R /opt/idroid/webkit-plain.json "$WEBKIT_PLAIN" || echo "webkit: not changed"; }
+
 # New Finder windows open the home folder: "Recents" asks the search index, which is off here, and never ends loading.
 python3 - $R << 'PYEOF' || echo "finder: the setting could not be changed"
 import os, plistlib, sys
@@ -292,20 +298,36 @@ if [ "$GPU_MODE" = "v3d" ]; then
     </dev/null >/opt/idroid/web-panel.log 2>&1 &
   echo $! > /opt/idroid/web-panel.pid
 
-  # Finder puts folder icons together itself, with Metal, and the plug-in of the Pi's GPU serves WindowServer alone: the icons
-  # stayed empty. Programs named in SOFT_METAL get the complete software renderer instead ("" turns it off).
+  # The plug-in of the Pi's GPU serves WindowServer alone. A program with Metal of its own gets iDroid's complete Metal:
+  # reims-graphics in the program -> gpu-host -> Vulkan. APP_METAL names those programs ("all": each one but WindowServer,
+  # "": none). Vulkan is the Pi's GPU where our driver is installed, else the CPU (APP_VULKAN=cpu asks for that).
   ICONS=()
-  SOFT_METAL=${SOFT_METAL-iconservicesagent}
-  if [ -n "$SOFT_METAL" ] && [ -x /opt/idroid/gpu/bin/gpu-host ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
-    LP_NUM_THREADS=2 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json setsid nice -n 5 /opt/idroid/gpu/bin/gpu-host --surface-ram 64 \
-      /tmp/idroid-gpu.sock </dev/null >/opt/idroid/gpu-host.log 2>&1 &
+  # The file /opt/idroid/app-metal does the same without a change here.
+  [ -f /opt/idroid/app-metal ] && APP_METAL=$(cat /opt/idroid/app-metal)
+  [ -f /opt/idroid/app-vulkan ] && APP_VULKAN=$(cat /opt/idroid/app-vulkan)  # "cpu" or "gpu"
+  APP_METAL=${APP_METAL-${SOFT_METAL-iconservicesagent}}
+  HOST=/opt/idroid/gpu/bin/gpu-host; HOST_ENV=(LP_NUM_THREADS=2 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json); VULKAN=cpu
+  if [ "${APP_VULKAN:-gpu}" = gpu ] && [ -x /opt/idroid/gpu-host ] && [ -f /opt/idroid/libvulkan_broadcom.so ] && [ -c /dev/udmabuf ]; then
+    HOST=/opt/idroid/gpu-host; HOST_ENV=(VK_ICD_FILENAMES=/opt/idroid/v3dv.json M2V_SMALL_FLOOR=1); VULKAN=gpu
+    # one shared block of memory may be larger than the 64 MB the kernel allows by default
+    echo 1024 > /sys/module/udmabuf/parameters/size_limit_mb 2>/dev/null || true
+  fi
+  if [ -n "$APP_METAL" ] && [ -x "$HOST" ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
+    # When it loses the GPU it ends and is started again; the programs that drew with it end too, and macOS starts its own again
+    env "${HOST_ENV[@]}" RVG_EXIT_WHEN_LOST=1 setsid nice -n 5 bash -c '
+      for n in $(seq 1 50); do rm -f /tmp/idroid-gpu.sock; "$0" --surface-ram 64 /tmp/idroid-gpu.sock; echo "gpu-host ended ($?), start $n"; sleep 0.3; done
+    ' "$HOST" </dev/null >/opt/idroid/gpu-host.log 2>&1 &
     echo $! > /opt/idroid/gpu-host.pid
     for i in $(seq 1 20); do [ -S /tmp/idroid-gpu.sock ] && break; sleep 0.5; done
-    if [ -S /tmp/idroid-gpu.sock ]; then ICONS=(--gpu /tmp/idroid-gpu.sock); for n in $SOFT_METAL; do ICONS+=(--gpu-only "$n"); done; else echo "icons: no software renderer, folders stay without"; fi
+    if [ -S /tmp/idroid-gpu.sock ]; then
+      ICONS=(--gpu /tmp/idroid-gpu.sock)
+      if [ "$APP_METAL" = all ]; then ICONS+=(--gpu-not WindowServer); else for n in $APP_METAL; do ICONS+=(--gpu-only "$n"); done; fi
+      echo "applications' Metal: $APP_METAL, on the $VULKAN"
+    else echo "applications' Metal: gpu-host did not start, see gpu-host.log. Folder icons stay empty"; fi
   fi
 
   # macOS keeps the icons it made, empty ones too: when the way they are made changes, it has to make them again
-  MADE_BY="v3d;soft=$SOFT_METAL;3"
+  MADE_BY="v3d;$VULKAN=$APP_METAL;5"
   if [ "$(cat /opt/idroid/icons.made-by 2>/dev/null)" != "$MADE_BY" ]; then
     rm -rf /opt/idroid/root/Library/Caches/com.apple.iconservices.store
     find /opt/idroid/root/private/var/folders -maxdepth 4 -type d -name com.apple.iconservices -path '*/C/*' -exec rm -rf {} + 2>/dev/null || true

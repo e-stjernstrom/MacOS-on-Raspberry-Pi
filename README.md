@@ -4,7 +4,7 @@ Booting **unmodified macOS 27.2.1 (`26B131`, `MacBookAir10,1`)** natively on a *
 
 **No QEMU, no KVM, no CPU emulation.** macOS arm64e userspace binaries (`launchd`, `WindowServer`, `Finder`, `Dock`, `ControlCenter`, `System Settings`, `TextEdit`, `Terminal`) run directly as Linux processes on the Pi 5's Cortex-A76 cores via `ikernel`'s `seccomp` HLE.
 
-> **Honest Expectations:** This is a working proof-of-concept, not a daily driver. Because Pi 5's built-in VideoCore VII (`V3D 7.1.7`) GPU lacks the Vulkan 1.4 features `metal2vulkan` requires (`shaderInt64`, 196K bindless descriptors), **`GPU_MODE=hybrid` (default)** keeps `WindowServer` / `Dock` / `Finder` on CPU `llvmpipe` (clean, ~20–28 FPS at 2.8 GHz) while routing macOS apps (`Terminal`, `System Settings`, `Calculator`, `Activity Monitor`, `TextEdit`, `Notes`, and `metal_*` Metal apps) directly to Pi 5's **hardware VideoCore VII GPU** (`/dev/dri/renderD128`) via `v3d_bridge` + `RavynV3DMetal.bundle`. See [Hardware V3D 7.1.7 Hybrid GPU Support](#hardware-v3d-717-hybrid-gpu-support) for exact numbers and limits.
+> **Honest Expectations:** This is a working proof-of-concept, not a daily driver. Because Mesa's stock Vulkan driver for the Pi 5's built-in VideoCore VII (`V3D 7.1.7`) GPU lacks the Vulkan 1.4 features `metal2vulkan` requires (`shaderInt64`, 196K bindless descriptors), **`GPU_MODE=hybrid` (default)** keeps `WindowServer` / `Dock` / `Finder` on CPU `llvmpipe` (clean, ~20–28 FPS at 2.8 GHz) while routing macOS apps (`Terminal`, `System Settings`, `Calculator`, `Activity Monitor`, `TextEdit`, `Notes`, and `metal_*` Metal apps) directly to Pi 5's **hardware VideoCore VII GPU** (`/dev/dri/renderD128`) via `v3d_bridge` + `RavynV3DMetal.bundle`. See [Hardware V3D 7.1.7 Hybrid GPU Support](#hardware-v3d-717-hybrid-gpu-support) for exact numbers and limits.
 
 ![macOS 27.2.1 Tahoe Desktop on Raspberry Pi 5](idroid-pi5/screenshots/macos27-tahoe-live.jpg)
 
@@ -32,11 +32,14 @@ Booting **unmodified macOS 27.2.1 (`26B131`, `MacBookAir10,1`)** natively on a *
 │   │   ├── ikernel-v3d-hybrid.patch              # iDroid v0.9 patch: --v3d, per-app hybrid routing, F_SETNOSIGPIPE, cursor fix
 │   │   ├── malum_gpud_linux.c                    # Linux aarch64 port of ProjectMalum AIR->NIR->V3D QPU daemon
 │   │   ├── malum_gpu_proto.h / dtvdrm.h          # FIFO wire protocol & Linux DRM V3D shim headers
+│   │   ├── mesa-v3dv-metal.patch                 # Mesa Vulkan driver (v3dv): what metal2vulkan asks for, on V3D 7.1
+│   │   ├── build-v3dv.sh / vktest/               # Builds that driver; checks of what the patch adds
 │   │   ├── TRAPS.md                             # Known traps of the V3D desktop: symptom, cause, fix
 │   │   └── metal_v3d_demo.c                      # Native macOS Metal.framework V3D hardware test (50 passes in 3.3 ms)
 │   ├── mac-web-panel.py                          # Browser remote desktop (:8081, Pointer Lock mouse + USB HID keyboard)
 │   ├── hdmi-panel.c                              # 71 KB native C/SDL2 KMS/DRM fullscreen HDMI viewer (Ctrl+Alt+Q exits)
 │   ├── start-macos.sh                            # Clean launcher (gpu-host + web panel + ikernel)
+│   ├── webkit-plain.py                           # Web pages: takes an instruction the Pi lacks out of the code WebKit writes
 │   ├── systemd/
 │   │   ├── idroid-macos.service                  # Auto-boot macOS 27.2.1 on power-on
 │   │   └── idroid-hdmi.service                   # Auto-attach fullscreen HDMI viewer
@@ -100,7 +103,7 @@ sudo /opt/idroid/start-macos.sh
 
 ## Hardware V3D 7.1.7 Hybrid GPU Support
 
-Pi 5's VideoCore VII (`V3D 7.1.7`, `/dev/dri/renderD128`) cannot run `metal2vulkan` (`reims-vgpu`) because `V3DV` lacks `shaderInt64`, bindless descriptor arrays (`16` vs `196,608` required), and `maxComputeWorkGroupInvocations` (`256` vs `1,024` required).
+Pi 5's VideoCore VII (`V3D 7.1.7`, `/dev/dri/renderD128`) cannot run `metal2vulkan` (`reims-vgpu`) with Mesa's stock driver (for a patched one see [Applications on the GPU](#applications-on-the-gpu-through-vulkan-experimental)), because `V3DV` lacks `shaderInt64`, bindless descriptor arrays (`16` vs `196,608` required), and `maxComputeWorkGroupInvocations` (`256` vs `1,024` required).
 
 To bypass Vulkan limits, `idroid-pi5/v3d/` adds a **direct Linux DRM V3D bridge** (`v3d_bridge.{h,cpp}`) and a **Linux aarch64 port of `malum_gpud`** (from [ProjectMalum](https://github.com/Cam396/ProjectMalum)) into `ikernel`, supporting three launch modes via `GPU_MODE`:
 
@@ -119,6 +122,21 @@ To bypass Vulkan limits, `idroid-pi5/v3d/` adds a **direct Linux DRM V3D bridge*
 - **`GPU_MODE=v3d` (experimental):** Routes `WindowServer` itself to `malum_gpud` + `V3D 7.1.7` (compiles `43/43` QuartzCore AIR pipelines to V3D QPU shaders and executes hardware `v3d_core0` jobs, but currently exhibits upstream AIR-to-NIR glass/blur white-out and Dock `pf=115` artifacts).
   See [`TRAPS.md`](idroid-pi5/v3d/TRAPS.md) for the causes found on a 4 GB Pi 5 at 2560×1440 (black windows, full-screen flashes, memory growth, missing Finder icons) and what fixes each.
 - **`GPU_MODE=llvmpipe`:** Pure CPU `reims-graphics` (`llvmpipe`) fallback.
+
+### Applications on the GPU through Vulkan (experimental)
+
+`GPU_MODE=v3d` gives the GPU to `WindowServer` only. With a patched `v3dv` the other programs get iDroid's complete Metal on the same GPU:
+program → `reims-graphics.bundle` → `gpu-host` → `metal2vulkan` → `v3dv` → V3D 7.1.
+
+1. Use the branch `pi5-v3d` of the iDroid fork (the repository `iDroid` of the same account as this one) for `ikernel`, `gpu-host` and `libreims_vgpu.so`.
+2. Check out Mesa at `fea34854`, apply `idroid-pi5/v3d/mesa-v3dv-metal.patch`, run `idroid-pi5/v3d/build-v3dv.sh`.
+3. Put `gpu-host`, `reims-vgpu-compile`, `libreims_vgpu.so`, `libvulkan_broadcom.so` and an ICD file `v3dv.json` that names the driver into `/opt/idroid/`.
+4. Write `all` (or program names) into `/opt/idroid/app-metal`. `cpu` in `/opt/idroid/app-vulkan` goes back to drawing on the CPU.
+
+**State on 24 December 2026.** On a Pi 5: folder icons, a Metal check program and the lock screen draw this way, with `all` set. On another
+Arm64 computer with a CPU renderer in place of the GPU: Safari (Wikipedia, apple.com), Weather, Chess and eight more applications open and do not
+crash. Not tested yet: those applications on the Pi's own GPU, and long use. The GPU was reset three times on 23 December. A race in the
+driver was fixed since, but it is not proven to be the cause.
 
 ## Credits & License
 

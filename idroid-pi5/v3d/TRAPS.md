@@ -104,3 +104,7 @@ launchd then promises to start them and never can, so the caller waits for ever.
   shows nothing). The V3D plug-in serves WindowServer alone. It gets the software renderer now: `SOFT_METAL` in `start-macos.sh`.
 - `ikernel` made the `RgfxAccelerator` node before the program's name was known, so `--gpu-only` never chose the other plug-in.
 - macOS keeps the icons it made, empty ones too (`/Library/Caches/com.apple.iconservices.store`). Clear them when the way changes.
+- **Half-drawn frames (flicker, windows without contents, the Dock or menu bar gone for a moment):** CoreAnimation gives a frame in
+  several command buffers. The plug-in showed the screen texture at every commit. Now a commit only notes it, and the display's
+  `SwapEnd`, which ikernel reports through method 32 of the V3D client, shows it.
+- A replay must ask for the pixels (`want` in the shared page) and clear the shared picture first, or it saves the picture of the run before.

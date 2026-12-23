@@ -98,7 +98,8 @@ d = plistlib.load(open(p, "rb")); jobs = d["LaunchDaemons"]
 gone = [k for k, j in jobs.items() if j.get("Label") in DROP]
 for k in gone: del jobs[k]
 # Jobs that were left out although others ask for them again and again: coreauthd asks for biometrickitd without a pause
-BACK = {"LaunchDaemons": ("com.apple.biometrickitd",)}
+# sysextd: programs with a system extension (firewalls, VPNs) ask for it; it starts only when asked, so it costs nothing before
+BACK = {"LaunchDaemons": ("com.apple.biometrickitd", "com.apple.sysextd")}
 back = 0
 for folder, labels in BACK.items():
     for l in labels:
@@ -222,7 +223,7 @@ if [ "$GPU_MODE" = "v3d" ]; then
   # Finder puts folder icons together itself, with Metal, and the plug-in of the Pi's GPU serves WindowServer alone: the icons
   # stayed empty. Programs named in SOFT_METAL get the complete software renderer instead ("" turns it off).
   ICONS=()
-  SOFT_METAL=${SOFT_METAL-iconservicesagent Finder}
+  SOFT_METAL=${SOFT_METAL-iconservicesagent}
   if [ -n "$SOFT_METAL" ] && [ -x /opt/idroid/gpu/bin/gpu-host ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
     LP_NUM_THREADS=2 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json setsid nice -n 5 /opt/idroid/gpu/bin/gpu-host --surface-ram 64 \
       /tmp/idroid-gpu.sock </dev/null >/opt/idroid/gpu-host.log 2>&1 &

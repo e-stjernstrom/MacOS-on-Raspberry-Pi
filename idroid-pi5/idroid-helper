@@ -1,0 +1,35 @@
+#!/bin/bash
+# idroid-helper: does these fixed things for the tests, one at a time, asked for by the file ~/up/do3. Started at boot by
+# idroid-helper.service, so that no password is needed after a restart of the Pi. NOTE: it installs programs from ~/up as root,
+# so whoever can sign in as this user can become root while it is there. It ends by itself at the time in /etc/idroid-helper.until.
+# To take it away: sudo systemctl disable --now idroid-helper; sudo rm /etc/systemd/system/idroid-helper.service /usr/local/sbin/idroid-helper /etc/idroid-helper.until
+over() { [ "$(date +%s)" -ge "$(cat /etc/idroid-helper.until 2>/dev/null || echo 0)" ]; }
+over && { echo "the time is over"; exit 0; }
+U=$(cat /etc/idroid-helper.user); H=$(getent passwd "$U" | cut -d: -f6)/up; O=/opt/idroid; M="$O/root/private/tmp"; mkdir -p $H/out; rm -f $H/do3; echo "helper is running"
+while sleep 0.5; do
+  over && exit 0
+  [ -f $H/do3 ] || continue
+  v=$(head -c 40 $H/do3); rm -f $H/do3; echo "$(date +%T) $v"
+  { case "$v" in
+    install) for f in malum_gpud start-macos.sh learn-shaders.py set-network.py sound-link.py hdmi-panel mac-web-panel.py; do [ -f $H/$f ] && install -m755 $H/$f $O/$f && echo "installed $f"; done
+      [ -f $H/idroid-macos.service ] && install -m644 $H/idroid-macos.service /etc/systemd/system/ && systemctl daemon-reload;;
+    system) # the system program, the graphics plug-in and the shader list, with the ones before kept once as *.first
+      [ -f $H/ikernel ] && { cp -n /usr/local/bin/ikernel $O/ikernel.first; install -m755 $H/ikernel /usr/local/bin/ikernel && echo "installed ikernel"; }
+      [ -f $H/RavynV3DMetal ] && for d in System/Library/Extensions Library/GPUBundles; do
+        t=$O/root/$d/RavynV3DMetal.bundle/Contents/MacOS/RavynV3DMetal; cp -n $t $O/RavynV3DMetal.first; install -m755 $H/RavynV3DMetal $t && echo "installed plug-in in $d"; done
+      [ -f $H/quartzcore.manifest ] && { cp -n $O/quartzcore.manifest $O/quartzcore.manifest.first; install -m644 $H/quartzcore.manifest $O/quartzcore.manifest && echo "installed shader list"; };;
+    first) # back to what was there before
+      install -m755 $O/ikernel.first /usr/local/bin/ikernel; install -m644 $O/quartzcore.manifest.first $O/quartzcore.manifest
+      for d in System/Library/Extensions Library/GPUBundles; do install -m755 $O/RavynV3DMetal.first $O/root/$d/RavynV3DMetal.bundle/Contents/MacOS/RavynV3DMetal; done; echo "put back";;
+    restart) systemctl restart idroid-macos; echo "restarted $?";;
+    hdmi-restart) systemctl restart 'idroid-hdmi*'; systemctl list-units --no-legend 'idroid-*';;
+    record-on) touch $O/record;; record-off) rm -f $O/record $O/stream.bin;;
+    logs) cp $O/*.log $M/ravyn*.log $O/quartzcore.manifest $H/out/ 2>/dev/null; journalctl -b -u "idroid-*" --no-pager > $H/out/journal.txt;;
+    stack) p=$(for x in /proc/[0-9]*; do [ "$(cat $x/comm 2>/dev/null)" = WindowServer ] && echo ${x#/proc/}; done | head -1); cp /proc/$p/maps $H/out/ws.maps; for i in 1; do timeout 25 gdb -nx -batch -p $p -ex "set auto-solib-add off" -x $H/stack.py 2>&1 | grep -vE "^\[New|^warning|^$"; sleep 0.3; done;;
+    hdmi) python3 $H/shot.py $H/out/hdmi.png;;
+    mac) echo "not while macOS runs: a second start empties the shared files of the first";;
+    mactest) install -m755 $H/mactest.sh $O/root/private/var/mactest.sh;;
+    reboot) systemctl reboot;;
+    *) echo "unknown";;
+  esac; } > $H/out/last3.tmp 2>&1; chown -R "$U": $H/out; mv $H/out/last3.tmp $H/out/last3.txt
+done

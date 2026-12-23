@@ -218,3 +218,16 @@
   - `MTLComputeCommandEncoder` SAXPY (262,144 floats = 1 MiB): **`332 us` HW QPU**, `errs=0/262144` BIT-EXACT PASS
   - `/proc/interrupts` `v3d_core0`: `0` → `361` hardware interrupts on fresh boot.
 - **Next single action:** Optional Phase 3 (Hailo-8L NPU bridge integration) or tracking upstream ProjectMalum fixes for `malum_gpud` glass/blur & `pf=115`.
+
+## 2026-12-24 — GPU memory leak, overlapped frames, menu bar without a click
+- **What changed (local only, not committed):**
+  - `ikernel`: freeing a V3D buffer now also releases its mappings in the guest; `#!` scripts run through `posix_spawn`/`execve`; with `--v3d` and `--gpu-only`, programs that are not named keep the V3D device.
+  - `MalumV3DMetal`: WindowServer textures no longer take a GPU buffer each.
+  - `malum_gpud`: the next frame is prepared while the GPU draws the present one; the daemon stays in memory (`mlockall`, on fault). `MALUM_SYNC=1` gives the old order.
+  - `start-macos.sh`: `SetStoreUpdateService.xpc` and `com.apple.biometrickitd` are back; `dev.idroid.activate` runs `open -b com.apple.finder` once after login.
+- **Exact test output:**
+  - Replay of 203 recorded frames: frames 60, 100, 140, 185, 200, 203 pixel-identical to the previous daemon; `29.1 ms a frame` → `18.7 ms a frame`.
+  - `Unevictable` 2,383 MB → 135 MB after restart; `MemAvailable` 157 MB → 1,644 MB. Long use not tested yet.
+  - Menu bar with Apple menu about 95 s after start without input (one run); before, it was missing after 5 minutes. The Dock plate is still missing.
+  - launchd: `entering ondemand mode` 07:10:28, `exiting ondemand mode` 07:11:29.
+- **Next single action:** find out why loginwindow does not get `com.apple.desktop.ready` and waits 60 s.

@@ -20,7 +20,7 @@ Booting **unmodified macOS 27.2.1 (`26B131`, `MacBookAir10,1`)** natively on a *
 .
 ├── idroid-pi5/
 │   ├── install-on-pi5.sh                         # Step-by-step Pi 5 installer (ikernel, fwprep, HDMI viewer, systemd)
-│   ├── configure-macos-root.sh                   # AutoLogin, disable leaking QuickLook/audiomxd, Tahoe wallpaper, Reduce Transparency
+│   ├── configure-macos-root.sh                   # AutoLogin, take unneeded services out of launchd's list, Tahoe wallpaper, Reduce Transparency
 │   ├── patches/
 │   │   └── idroid-pi5-cortex-a76-macos27.patch   # Cortex-A76 ISA compat (CNTVCTSS, SB, DIT, SHA3) + MacBookAir10,1 IPSW fetch
 │   ├── gpu/
@@ -32,6 +32,7 @@ Booting **unmodified macOS 27.2.1 (`26B131`, `MacBookAir10,1`)** natively on a *
 │   │   ├── ikernel-v3d-hybrid.patch              # iDroid v0.9 patch: --v3d, per-app hybrid routing, F_SETNOSIGPIPE, cursor fix
 │   │   ├── malum_gpud_linux.c                    # Linux aarch64 port of ProjectMalum AIR->NIR->V3D QPU daemon
 │   │   ├── malum_gpu_proto.h / dtvdrm.h          # FIFO wire protocol & Linux DRM V3D shim headers
+│   │   ├── TRAPS.md                             # Known traps of the V3D desktop: symptom, cause, fix
 │   │   └── metal_v3d_demo.c                      # Native macOS Metal.framework V3D hardware test (50 passes in 3.3 ms)
 │   ├── mac-web-panel.py                          # Browser remote desktop (:8081, Pointer Lock mouse + USB HID keyboard)
 │   ├── hdmi-panel.c                              # 71 KB native C/SDL2 KMS/DRM fullscreen HDMI viewer (Ctrl+Alt+Q exits)
@@ -116,6 +117,7 @@ To bypass Vulkan limits, `idroid-pi5/v3d/` adds a **direct Linux DRM V3D bridge*
     - **Standard 2D AppKit apps (`Terminal`, `System Settings`, `Calculator`, `Activity Monitor`):** open `/dev/dri/renderD128` cleanly (`v3d: opened /dev/dri/renderD128`) and render without glitches (their 2D CoreGraphics UI widgets do not submit 3D/compute shaders, so `v3d_core0` interrupts only increment on real Metal render/compute workloads).
   - Build the universal `RavynV3DMetal.bundle` directly from `Cam396/ProjectMalum` with [`idroid-pi5/v3d/build-v3d-bundle.sh`](idroid-pi5/v3d/build-v3d-bundle.sh).
 - **`GPU_MODE=v3d` (experimental):** Routes `WindowServer` itself to `malum_gpud` + `V3D 7.1.7` (compiles `43/43` QuartzCore AIR pipelines to V3D QPU shaders and executes hardware `v3d_core0` jobs, but currently exhibits upstream AIR-to-NIR glass/blur white-out and Dock `pf=115` artifacts).
+  See [`TRAPS.md`](idroid-pi5/v3d/TRAPS.md) for the causes found on a 4 GB Pi 5 at 2560×1440 (black windows, full-screen flashes, memory growth, missing Finder icons) and what fixes each.
 - **`GPU_MODE=llvmpipe`:** Pure CPU `reims-graphics` (`llvmpipe`) fallback.
 
 ## Credits & License

@@ -167,6 +167,78 @@ if n == 2:   # one for each of the two processor kinds in the file
 elif b.count(code(0x4020)) != 2: print("loginwindow: the place was not found", n)
 PYEOF
 
+# CoreFoundation and others check their own objects with PACGA, an instruction the Pi 5's processor has not: each one was a
+# trap that ikernel answered, twice for every look at an object. An ikernel that knows the plain form of it ("plain PACGA 1")
+# gets it in the system libraries too, in place; with any other ikernel the original instructions come back.
+# (macOS's guard against damaged objects gets weaker by it: the code is no longer secret. PLAIN_CHECKS=0 in idroid.txt: off.)
+PLAIN_CHECKS="${PLAIN_CHECKS:-1}"; PLAIN_CHECKS="${PLAIN_CHECKS%$'\r'}"
+python3 - $R /usr/local/bin/ikernel /opt/idroid/plain-checks.json "$PLAIN_CHECKS" << 'PYEOF' || echo "checks: the system libraries could not be changed"
+import json, mmap, os, re, struct, sys
+root, kernel, note, on = sys.argv[1:5]
+cache = root + "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
+want = on != "0" and b"plain PACGA 1" in open(kernel, "rb").read() and "crc32" in open("/proc/cpuinfo").read()
+have = json.load(open(note)) if os.path.exists(note) else None
+def put(words, new):
+    files = {}
+    for f, off, a, b in words: files.setdefault(f, []).append((off, a, b))
+    n = 0
+    for f, l in files.items():
+        fd = os.open(cache + f, os.O_RDWR)
+        for off, a, b in l:
+            now, to = struct.unpack("<I", os.pread(fd, 4, off))[0], b if new else a
+            if now == to: continue
+            if now != (a if new else b): raise SystemExit(f"checks: {f} {off:#x} is {now:#x}, not touched")
+            os.pwrite(fd, struct.pack("<I", to), off); n += 1
+        os.fsync(fd); os.close(fd)
+    return n
+if have:
+    n = put(have, want)
+    if n: print("checks:", n, "instructions", "plain" if want else "as they were")
+    raise SystemExit
+if not want: raise SystemExit
+maps, main = [], open(cache, "rb").read()
+for f in [""] + [n[len("dyld_shared_cache_arm64e"):] for n in sorted(os.listdir(os.path.dirname(cache))) if re.fullmatch(r"dyld_shared_cache_arm64e\.\d+", n)]:
+    h = open(cache + f, "rb").read(4096); o, k = struct.unpack_from("<II", h, 16)
+    for i in range(k):
+        a, s, fo, _, prot = struct.unpack_from("<QQQII", h, o + 32 * i)
+        if prot & 4: maps.append((a, s, fo, f))
+io, ic = struct.unpack_from("<II", main, 0x1C0); words = []; opened = {}
+NAMES = ("libobjc.A.dylib", "CoreFoundation", "Foundation", "CoreGraphics", "JavaScriptCore", "libsystem_trace.dylib")
+for i in range(ic):
+    addr, _, _, po, _ = struct.unpack_from("<QQQII", main, io + 32 * i); path = main[po:main.index(b"\0", po)].decode()
+    name = path.split("/")[-1]
+    if name not in NAMES or "/iOSSupport/" in path: continue
+    a, s, fo, f = next(m for m in maps if m[0] <= addr < m[0] + m[1])
+    if f not in opened: opened[f] = mmap.mmap(os.open(cache + f, os.O_RDONLY), 0, prot=mmap.PROT_READ)
+    b = opened[f]; p = fo + addr - a; n = struct.unpack_from("<I", b, p + 16)[0]; q = p + 32
+    for _ in range(n):
+        c, l = struct.unpack_from("<II", b, q)
+        if c == 0x19:
+            for j in range(struct.unpack_from("<I", b, q + 64)[0]):
+                t = q + 72 + 80 * j; va, vs = struct.unpack_from("<QQ", b, t + 32); fl = struct.unpack_from("<I", b, t + 64)[0]
+                if not fl & 0x80000400: continue
+                m2 = next((m for m in maps if m[0] <= va < m[0] + m[1]), None)
+                if not m2: continue
+                if m2[3] not in opened: opened[m2[3]] = mmap.mmap(os.open(cache + m2[3], os.O_RDONLY), 0, prot=mmap.PROT_READ)
+                d = opened[m2[3]]; x0 = m2[2] + va - m2[0]; sec = d[x0:x0 + vs]
+                at = [m.start() for m in re.finditer(rb"(?s)(?=.[\x30-\x33][\xc0-\xdf]\x9a)", sec) if m.start() % 4 == 0]
+                if not at: continue
+                w = lambda o: struct.unpack_from("<I", sec, o)[0]
+                if name == "libobjc.A.dylib":   # one function, the hash of a class's name: CRC-32 makes a good one
+                    if len(at) != 4 or w(at[-1] + 4) != 0xD360FD00: print("checks: libobjc is not as expected, left"); continue
+                    words += [(m2[3], x0 + o, w(o), 0x9AC05C00 | w(o) & 0x1F03FF) for o in at] + [(m2[3], x0 + at[-1] + 4, 0xD360FD00, 0x2A0803E0)]
+                    continue
+                for o in at:
+                    u = w(o); rm, rn, rd = u >> 16 & 31, u >> 5 & 31, u & 31
+                    # Foundation's hash of a value folds the code (orr x, a, b, lsr #32): it stays a trap with a real hash
+                    fold = any((w(o + 4 * z) & 0xFFE0FC00) == 0xAA408000 for z in range(1, 6) if o + 4 * z + 4 <= len(sec))
+                    words.append((m2[3], x0 + o, u, 0x8000 | rm << 10 | rn << 5 | rd if fold else 0xCA008000 | rn << 16 | rm << 5 | rd)) if rm != 31 or fold else None
+        q += l
+with open(note + ".new", "w") as f: json.dump(words, f); f.flush(); os.fsync(f.fileno())
+os.replace(note + ".new", note)
+print("checks:", put(words, True), "of", len(words), "instructions in the system libraries are plain now")
+PYEOF
+
 # New Finder windows open the home folder: "Recents" asks the search index, which is off here, and never ends loading.
 python3 - $R << 'PYEOF' || echo "finder: the setting could not be changed"
 import os, plistlib, sys

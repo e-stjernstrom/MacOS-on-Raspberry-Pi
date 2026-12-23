@@ -49,10 +49,15 @@ struct mg_shown {
     uint32_t want_small, small_w, small_h;
     uint32_t small_seq; /* the gpu_seq it was made from; its place is small_now */
     uint32_t small_now;
+    /* gpu_mod 0: the buffers are rows without tiling in memory the display hardware can read, and the HDMI program
+     * puts them on the screen as they are, without the GPU. The two numbers are the buffer (1 and up) that is on the
+     * screen and the one that will be next: neither may be drawn into. 0: none. */
+    uint32_t scan_now, scan_next;
+    int32_t gpu_fd3; /* the fourth buffer; the first three are gpu_fd */
 };
 #define MG_SMALL_W 1280u
 #define MG_SMALL_BYTES ((size_t)MG_SMALL_W * MG_SMALL_W * 4u)
-#define MG_GPU_BUFS 3u
+#define MG_GPU_BUFS 4u /* shown, next to be shown, the newest, and one to draw into */
 #define MG_WANT_SECONDS 2u
 #define MG_FB_FILE (MG_FB_SIZE + 4096u + 2 * MG_SMALL_BYTES)
 #define MG_MAGIC 0x4d475055u /* 'MGPU' */
@@ -66,12 +71,16 @@ enum {
     MG_REPLY = 6,
     MG_COMPUTE = 8,      /* struct mg_compute, then the bytes of each buffer; no reply */
     MG_COMPUTE_INFO = 9, /* char[96] kernel name; reply: status 0 when it can run, draws = mask of written textures */
+    MG_NEEDS = 11,       /* char[160] pipeline label, uint32_t format of its target; reply: status 0 and in x, y, w, h 4 bits for
+                          * each of the 16 vertex and 16 fragment buffer slots: 0 not read, n: read as far as 8 << n bytes,
+                          * 15: anywhere. Without it every bound buffer went over with 4 KB, 17 KB a draw. */
     MG_COPY = 10,        /* struct mg_copy: texture to texture on the GPU */
     MG_TEX_RELEASE = 7, /* uint64_t texture ID, when MG_CAP_TEX_RELEASE was accepted */
 };
 
 #define MG_CAP_TEX_RELEASE (1u << 0)
 #define MG_CAP_COMPUTE (1u << 1)
+#define MG_CAP_NEEDS (1u << 2)
 
 /* A sampler in 8 bytes, lowest first: 1 when set, address s, t, r, min, mag, mip filter, normalized (Metal's numbers). */
 

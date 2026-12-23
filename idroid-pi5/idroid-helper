@@ -29,6 +29,17 @@ while sleep 0.5; do
     hdmi) python3 $H/shot.py $H/out/hdmi.png;;
     mac) echo "not while macOS runs: a second start empties the shared files of the first";;
     mactest) install -m755 $H/mactest.sh $O/root/private/var/mactest.sh;;
+    boot) # our own block at the end of config.txt, from ~/up/boot.txt; only these settings, within what the board takes
+      C=/boot/firmware/config.txt; ok='^(#.*|\[(all|pi5)\]|arm_freq=2[0-7]00|v3d_freq=(9[0-9]0|1000)|over_voltage_delta=([0-9]{1,4}|[1-4][0-9]{4}|50000)|dtoverlay=(cma,cma-[0-9]+|disable-bt|miniuart-bt|vc4-kms-v3d(,cma-[0-9]+)?)|dtparam=(i2c_arm|spi|uart0|i2s|audio)=(on|off)|)$'
+      if [ ! -f $H/boot.txt ] || grep -vqE "$ok" $H/boot.txt; then echo "refused:"; grep -vE "$ok" $H/boot.txt
+      else cp -n $C $C.before-idroid; { sed '/^# idroid-begin$/,/^# idroid-end$/d' $C; echo "# idroid-begin"; cat $H/boot.txt; echo "# idroid-end"; } > $C.new && mv $C.new $C && sync && echo "installed boot settings"; fi;;
+    units) for f in $H/units/idroid-*.{service,path,timer}; do [ -f "$f" ] && install -m644 "$f" /etc/systemd/system/ && echo "installed ${f##*/}"; done
+      systemctl daemon-reload; for f in $H/units/idroid-*.{service,path,timer}; do [ -f "$f" ] && systemctl enable "${f##*/}" 2>&1 | tail -1; done;;
+    put) for f in $H/put/*; do [ -f "$f" ] && { t=$O/${f##*/}; [ -f "$t" ] && cp -n "$t" "$t.first"; install -m755 "$f" "$t" && echo "installed ${f##*/}"; }; done;;
+    packages) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bluez-tools python3-dbus python3-gi python3-evdev i2c-tools gdb strace linux-perf libdrm-tests v4l-utils 2>&1 | tail -4;;
+    units-off) for u in $(cat $H/units-off.txt); do case $u in cups*|ModemManager*|triggerhappy*|avahi-daemon*|packagekit*|colord*|udisks2*|rpi-connect*|wayvnc*|lightdm*|serial-getty*|apt-daily*|man-db*|e2scrub*|fstrim*) systemctl disable --now "$u" 2>&1 | tail -1; echo "off $u";; *) echo "not on the list: $u";; esac; done;;
+    units-on) for u in $(cat $H/units-off.txt); do systemctl enable --now "$u" 2>&1 | tail -1; done;;
+    clean) rm -f $O/stream.bin $M/frame-mode /tmp/malum-trace /tmp/malum-passes /tmp/macos-diag; echo "cleaned";;
     reboot) systemctl reboot;;
     *) echo "unknown";;
   esac; } > $H/out/last3.tmp 2>&1; chown -R "$U": $H/out; mv $H/out/last3.tmp $H/out/last3.txt

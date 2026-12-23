@@ -15,6 +15,7 @@ lib = None
 if "--lib" in sys.argv:
     b = open(sys.argv[sys.argv.index("--lib") + 1], "rb").read()
     lib = {m[1].decode() for m in re.finditer(rb"NAME..([A-Za-z_][A-Za-z0-9_.]*)\0", b, re.S)}
+    del b  # 180 MB, and this program stays
 missed = set()
 
 
@@ -132,7 +133,7 @@ def main():
             print("manifest:", *saved, "waiting:", len(pending), len(psos), flush=True)
         if "--once" in sys.argv:
             return
-        time.sleep(0.1)
+        time.sleep(0.5)
 
 
 main()

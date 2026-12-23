@@ -231,3 +231,13 @@
   - Menu bar with Apple menu about 95 s after start without input (one run); before, it was missing after 5 minutes. The Dock plate is still missing.
   - launchd: `entering ondemand mode` 07:10:28, `exiting ondemand mode` 07:11:29.
 - **Next single action:** find out why loginwindow does not get `com.apple.desktop.ready` and waits 60 s.
+
+## 2026-12-24 — Partial tiles, display hardware reads the frame, pointer on its own plane
+- **What changed:** `malum_gpud` (boxes of draws, changed squares, exchanged canvases), Mesa v3d (`mesa-v3d-partial-tiles.patch`), `hdmi-panel` (KMS planes), plug-in
+  (`MG_NEEDS`), `ikernel` and `start-macos.sh` (`PLAIN_CHECKS`), more fixed actions in `idroid-helper`.
+- **Exact test output:**
+  - Replay: frames 20, 60, 100, 140, 187, 200 of one recording and 900 to 1350 of a second one identical to the build before; `MALUM_CHECK=1`: all copies equal; `MALUM_CHECK=2`: 271 differences.
+  - Drag of a Finder window by its title bar: median `40 ms` a frame with GPU 91 to 96 % before, `17.8 ms` (90 %: `43 ms`) with GPU 32 % after (not the same number of windows, so compare it roughly).
+  - Pointer moving over a still desktop: 0 render jobs.
+- **Not tested:** other screen sizes, a screen with 10-bit colour, two screens, a second start of the viewer by hand.
+- **Next single action:** a way to the GPU for applications' own Metal shaders.

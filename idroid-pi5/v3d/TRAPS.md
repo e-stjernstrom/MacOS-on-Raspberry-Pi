@@ -113,3 +113,32 @@ launchd then promises to start them and never can, so the caller waits for ever.
   mantissa, and about one pixel in 32 became distance 0. `w16_views` now writes such changes of view out through `pack_half` before
   `widen_16bit`. It must leave `mov`, `vec` and `bcsel` alone: NIR types their operands uint, but they only carry the value.
   Checked: replay (137 to 29 marks at the Dock's corner, the rest are icon edges) and on the Pi, no draw refused.
+
+## Speed on a tile GPU (24 December, second part)
+
+Scope: any V3D 7.1 board with Mesa's Gallium driver, unless a line says otherwise.
+
+- **Do not guess which pass is slow; time each job.** `MALUM_JOBTIME=1` prints the time of every job in a replay. Sixty small passes a
+  frame looked like the problem and cost 0.02 ms each. Five passes over most of the screen took the time.
+- **CoreAnimation gives no scissor rectangles.** A small change then loads and stores every tile of a 2560x1440 target. `malum_gpud`
+  computes the box of each draw from its matrix and corner points, and hands Mesa the touched 64-pixel squares (`v3d_next_cover`,
+  `mesa-v3d-partial-tiles.patch`). GPU time of a recorded stream: 7.8 s to 3.6 s, pictures identical.
+- **Copies of the whole screen**: a TFU copy of 2560x1440 is about 6 ms, and there were two in a frame. Each screen-size texture now has a
+  64x64 bitmap of the squares that changed; only those are copied. The two canvases CoreAnimation draws in turn change places.
+  `MALUM_CHECK=1` compares every copy with the source byte by byte. `MALUM_CHECK=2` breaks copies on purpose: it must report errors.
+- **Mesa's fast blit joins a job that is still open.** If that job covers only a part of the target, tiles outside it are not written.
+  `v3d_blit.c` in the patch extends the job first.
+- **The viewer drew every frame a second time**, and again for each move of the pointer: 23 % of the GPU. With `gpu_mod` 0 the frames now
+  lie in linear buffers made by the display driver (vc4), and `hdmi-panel` puts them on the primary plane and the pointer on the cursor plane, in
+  one atomic commit per refresh. The frame cannot stay in V3D's own tiled layout (UIF): the Pi 5's display hardware does not read it.
+  Four buffers are needed (shown, next, newest, being drawn). Turn off: `touch /opt/idroid/no-scanout`, or `HDMI_PANEL_GPU=1` for the viewer.
+- **Red and blue changed places after that:** format 80 (BGRA8) has blue first in memory, so the buffer is `XRGB8888`, not `XBGR8888`.
+  The tiled path has the opposite order because its last copy swaps them. Compare a screenshot with a known colour after each change of path.
+- **Arguments of a draw were sent whole** (4 KB for each bound buffer, 17 KB a draw). The daemon now tells the plug-in once per pipeline
+  how far each shader reads (`MG_NEEDS`).
+- **`PACGA` traps on a Cortex-A76 (Armv8.0 to 8.2 boards).** macOS signs data with it in hot paths, and each one went through a signal handler. `start-macos.sh`
+  replaces 733 places in the shared cache by a plain `EOR` (`PLAIN_CHECKS`). This weakens a check of macOS against memory
+  corruption a little. `PLAIN_CHECKS=0` in `idroid.txt` turns it off.
+- **An application's own shaders do not run yet.** The plug-in drops the library an application passes and answers with built-in shaders, so
+  the 3D showcase and the 50 passes above only prove the way to the hardware, not that any application can draw.
+

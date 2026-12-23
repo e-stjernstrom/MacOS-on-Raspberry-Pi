@@ -27,7 +27,7 @@ echo "=== [2/6] Installing build & runtime dependencies ==="
 apt-get update
 apt-get install -y --no-install-recommends \
   git curl ca-certificates build-essential cmake ninja-build \
-  zlib1g-dev python3 python3-pil libsdl2-dev \
+  zlib1g-dev python3 python3-pil libsdl2-dev libdrm-dev libegl-dev libgles-dev \
   mesa-vulkan-drivers vulkan-tools zram-tools
 
 echo "=== [3/6] Installing Go 1.26 (for fwprep) ==="
@@ -64,7 +64,7 @@ mkdir -p /opt/idroid /opt/idroid/gpu/bin /opt/idroid/gpu/lib
 install -m 755 "$SCRIPT_DIR/mac-web-panel.py" /opt/idroid/mac-web-panel.py
 install -m 755 "$SCRIPT_DIR/start-macos.sh" /opt/idroid/start-macos.sh
 install -m 644 "$SCRIPT_DIR/hdmi-panel.c" /opt/idroid/hdmi-panel.c
-gcc -O2 -Wall /opt/idroid/hdmi-panel.c -o /opt/idroid/hdmi-panel $(sdl2-config --cflags --libs) -lpthread
+gcc -O2 -Wall -I"$SCRIPT_DIR/v3d" -I/usr/include/libdrm /opt/idroid/hdmi-panel.c -o /opt/idroid/hdmi-panel $(sdl2-config --cflags --libs) -ldrm -lEGL -lGLESv2 -lpthread -lm
 
 install -m 644 "$SCRIPT_DIR/systemd/idroid-macos.service" /etc/systemd/system/idroid-macos.service
 install -m 644 "$SCRIPT_DIR/systemd/idroid-hdmi.service" /etc/systemd/system/idroid-hdmi.service

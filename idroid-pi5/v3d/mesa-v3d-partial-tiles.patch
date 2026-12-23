@@ -1,0 +1,335 @@
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 304ac336..392ffaa0 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -448,8 +448,7 @@ v3d_tlb_blit_fast(struct pipe_context *pctx, struct pipe_blit_info *info)
+         int dst_height = u_minify(info->dst.resource->height0, info->dst.level);
+         if (info->dst.box.x != 0 || info->dst.box.width != dst_width ||
+             info->dst.box.y != 0 || info->dst.box.height != dst_height ||
+-            job->draw_min_x != 0 || job->draw_min_y != 0 ||
+-            job->draw_max_x != dst_width || job->draw_max_y != dst_height ||
++            job->draw_width != dst_width || job->draw_height != dst_height ||
+             !job->does_rasterization) {
+                 return;
+         }
+@@ -519,6 +518,26 @@ v3d_tlb_blit_fast(struct pipe_context *pctx, struct pipe_blit_info *info)
+ 
+         MESA_TRACE_FUNC();
+ 
++        /* A tile of this job moves three times with the blit in it (load, store,
++         * store to the destination), and twice for each of two jobs otherwise.
++         */
++        if (v3d_next_cover) {
++                const bool known = !job->scissor.disabled && job->cover.any && !job->cover.lost;
++                const unsigned across = MIN2(DIV_ROUND_UP(dst_width, V3D_COVER_SQUARE), 64);
++                const uint64_t in = BITFIELD64_MASK(across);
++                unsigned mine = 0, asked = 0, either = 0;
++                for (unsigned i = 0; i < DIV_ROUND_UP(dst_height, V3D_COVER_SQUARE) && i < 64; i++) {
++                        const uint64_t j = known ? job->cover.row[i] & in : in, b = v3d_next_cover[i] & in;
++                        mine += util_bitcount64(j);
++                        asked += util_bitcount64(b);
++                        either += util_bitcount64(j | b);
++                }
++                if (3 * either > 2 * mine + 2 * asked) {
++                        pipe_resource_reference(&dbuf.texture, NULL);
++                        return;
++                }
++        }
++
+         /* If we had any other jobs writing to the blit dst, or reading it,
+          * we should submit them now before we blit. Flushing the jobs that
+          * read it flushes the ones writing it too.
+@@ -529,6 +548,21 @@ v3d_tlb_blit_fast(struct pipe_context *pctx, struct pipe_blit_info *info)
+         v3d_flush_jobs_reading_resource(v3d, info->dst.resource,
+                                         V3D_FLUSH_DEFAULT, false);
+ 
++        /* The tiles which the job would have left out are part of the blit as
++         * well: those the caller asks for (v3d_next_cover), or all of them.
++         */
++        if (v3d_next_cover && !job->scissor.disabled &&
++            job->cover.any && !job->cover.lost) {
++                for (unsigned i = 0; i < ARRAY_SIZE(job->cover.row); i++)
++                        job->cover.row[i] |= v3d_next_cover[i];
++        } else {
++                job->scissor.disabled = true;
++        }
++        job->draw_min_x = 0;
++        job->draw_min_y = 0;
++        job->draw_max_x = dst_width;
++        job->draw_max_y = dst_height;
++
+         /* Program the job to blit from the TLB into the destination buffer */
+         info->mask &= ~PIPE_MASK_RGBA;
+         job->blit_tlb |= PIPE_CLEAR_COLOR0 << idx;
+@@ -613,6 +647,10 @@ v3d_tlb_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
+         job->draw_max_y = info->dst.box.y + info->dst.box.height;
+         job->scissor.disabled = false;
+         job->does_rasterization = true;
++        if (v3d_next_cover) {
++                memcpy(job->cover.row, v3d_next_cover, sizeof(job->cover.row));
++                job->cover.any = true;
++        }
+ 
+         /* The simulator complains if we do a TLB load from a source with a
+          * stride that is smaller than the destination's, so we program the
+@@ -1283,7 +1321,9 @@ v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+ 
+         v3d_tlb_blit_fast(pctx, &info);
+ 
+-        v3d_tfu_blit(pctx, &info);
++        /* The TFU copies whole images only */
++        if (!v3d_next_cover)
++                v3d_tfu_blit(pctx, &info);
+ 
+         v3d_tlb_blit(pctx, &info);
+ 
+@@ -1298,4 +1338,5 @@ v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+          */
+         v3d_flush_jobs_writing_resource(v3d, info.dst.resource,
+                                         V3D_FLUSH_DEFAULT, false);
++        v3d_next_cover = NULL;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index b0178dd4..ed4c00bd 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -111,8 +111,37 @@ v3d_bo_from_cache(struct v3d_screen *screen, uint32_t size, const char *name)
+         return bo;
+ }
+ 
++/* live buffers by use and size class, for v3d_bo_report() */
++static struct { const char *name; uint32_t cls; int n; int64_t bytes; } bo_use[256];
++static void bo_note(const char *name, uint32_t size, int d)
++{
++        uint32_t cls = util_logbase2(size);
++        for (int i = 0; i < 256; i++) {
++                if (!bo_use[i].name) bo_use[i].name = name, bo_use[i].cls = cls;
++                if (bo_use[i].cls == cls && !strcmp(bo_use[i].name, name)) {
++                        bo_use[i].n += d; bo_use[i].bytes += (int64_t)d * size;
++                        return;
++                }
++        }
++}
++void v3d_bo_report(void);
++void v3d_bo_report(void)
++{
++        for (int i = 0; i < 256 && bo_use[i].name; i++)
++                if (bo_use[i].bytes >= 1 << 20)
++                        printf("  bo %s %uK+: %d, %lld MB\n", bo_use[i].name, 1u << bo_use[i].cls >> 10, bo_use[i].n, (long long)bo_use[i].bytes >> 20);
++}
++
++static struct v3d_bo *v3d_bo_alloc_(struct v3d_screen *screen, uint32_t size, const char *name);
+ struct v3d_bo *
+ v3d_bo_alloc(struct v3d_screen *screen, uint32_t size, const char *name)
++{
++        struct v3d_bo *bo = v3d_bo_alloc_(screen, size, name);
++        if (bo) bo_note(bo->name, bo->size, 1);
++        return bo;
++}
++static struct v3d_bo *
++v3d_bo_alloc_(struct v3d_screen *screen, uint32_t size, const char *name)
+ {
+         struct v3d_bo *bo;
+         int ret;
+@@ -269,6 +298,7 @@ v3d_bo_cache_free_all(struct v3d_bo_cache *cache)
+ void
+ v3d_bo_last_unreference_locked_timed(struct v3d_bo *bo, time_t time)
+ {
++        if (bo->private) bo_note(bo->name, bo->size, -1);
+         struct v3d_screen *screen = bo->screen;
+         struct v3d_bo_cache *cache = &screen->bo_cache;
+         uint32_t page_index = bo->size / 4096 - 1;
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 2027d8ad..bcef251e 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -98,7 +98,14 @@ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ 
+ #define V3D_MAX_FS_INPUTS 64
+ 
+-#define V3D_JOB_MAX_SCISSORS 16
++#define V3D_JOB_MAX_SCISSORS 64
++#define V3D_COVER_SQUARE 64
++
++/* Set by a frontend in the same process just before a draw: the squares the
++ * draw can touch. Taken by that draw. Before a blit of a whole image onto
++ * another of its size: the squares to copy; more of them may be copied.
++ */
++extern const uint64_t *v3d_next_cover;
+ #define V3D_JOB_MAX_BO_HANDLE_COUNT 2048
+ #define V3D_JOB_MAX_BO_REFERENCED_SIZE (768 * 1024 * 1024)
+ /* Keeps the amount of queued GPU work in the range where the kernel does not
+@@ -436,6 +443,16 @@ struct v3d_job {
+                 } rects[V3D_JOB_MAX_SCISSORS];
+         } scissor;
+ 
++        /* The squares of V3D_COVER_SQUARE pixels which the queued draws can
++         * touch, one bit each: narrower than the scissor rects. Known only
++         * while every draw of the job came with v3d_next_cover.
++         */
++        struct {
++                bool lost;
++                bool any;
++                uint64_t row[64];
++        } cover;
++
+         /** @} */
+         /** @{
+          * Width/height of the color framebuffer being rendered to,
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 229754c7..3c44d69c 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -153,6 +153,8 @@ v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc)
+         _mesa_hash_table_insert(v3d->write_jobs, prsc, job);
+ }
+ 
++const uint64_t *v3d_next_cover;
++
+ void
+ v3d_flush_jobs_using_bo(struct v3d_context *v3d, struct v3d_bo *bo)
+ {
+@@ -625,6 +627,14 @@ enable_double_buffer_mode(struct v3d_job *job)
+ void
+ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+ {
++        static int malum_jobs = -1; /* for replays: a line for each job, with what made it leave */
++        if (malum_jobs < 0)
++                malum_jobs = getenv("MALUM_JOBS") != NULL;
++        if (malum_jobs)
++                printf("JOB %ux%u draws %u bos %u size %uK tiles %u,%u-%u,%u load %x store %x clear %x from %p %p\n", job->draw_width, job->draw_height,
++                       job->draw_calls_queued, job->submit.bo_handle_count, (unsigned)(job->referenced_size >> 10),
++                       job->draw_min_x, job->draw_min_y, job->draw_max_x, job->draw_max_y, job->load, job->store, job->clear_tlb,
++                       __builtin_return_address(0), (void *)v3d_job_submit);
+         struct v3d_screen *screen = v3d->screen;
+         struct v3d_device_info *devinfo = &screen->devinfo;
+ 
+@@ -708,6 +718,14 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+ 
+         v3d_clif_dump(v3d, job);
+ 
++        static int malum_time = -1;
++        if (malum_time < 0)
++                malum_time = getenv("MALUM_JOBTIME") != NULL;
++        struct timespec m0, m1;
++        if (malum_time) {
++                drmSyncobjWait(v3d->fd, &v3d->out_sync, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++                clock_gettime(CLOCK_MONOTONIC, &m0);
++        }
+         if (!V3D_DBG(NORAST)) {
+                 int ret;
+                 ret = v3d_ioctl(v3d->fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit);
+@@ -723,6 +741,16 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+                         }
+                 }
+ 
++                if (malum_time) {
++                        drmSyncobjWait(v3d->fd, &v3d->out_sync, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++                        clock_gettime(CLOCK_MONOTONIC, &m1);
++                        unsigned sq = 0;
++                        for (unsigned i = 0; i < 64; i++) sq += util_bitcount64(job->cover.row[i]);
++                        printf("JT %u us %ux%u draws %u squares %u%s load %x clear %x\n",
++                               (unsigned)((m1.tv_sec - m0.tv_sec) * 1000000 + (m1.tv_nsec - m0.tv_nsec) / 1000), job->draw_width, job->draw_height,
++                               job->draw_calls_queued, sq, job->scissor.disabled ? " all" : job->cover.lost ? " lost" : "", job->load, job->clear_tlb);
++                }
++
+                 /* If we are submitting a job in the middle of transform
+                  * feedback or there is a primitives generated query with a
+                  * geometry shader then we need to read the primitive counts
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 7a07d196..3183722b 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -223,6 +223,15 @@ v3dX(emit_state)(struct pipe_context *pctx)
+         struct v3d_job *job = v3d->job;
+         bool rasterizer_discard = v3d->rasterizer->base.rasterizer_discard;
+ 
++        if (v3d_next_cover) {
++                for (unsigned i = 0; i < ARRAY_SIZE(job->cover.row); i++)
++                        job->cover.row[i] |= v3d_next_cover[i];
++                job->cover.any = true;
++                v3d_next_cover = NULL;
++        } else {
++                job->cover.lost = true;
++        }
++
+         /* Scissor state is part of rasterizer state, but we mark
+          * rasterizer_scissor dirty if needed at v3d_rasterizer_state_bind()
+          */
+@@ -274,19 +283,34 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                     job->scissor.disabled = true;
+                 } else if (!job->scissor.disabled &&
+                            (v3d->dirty & V3D_DIRTY_SCISSOR)) {
+-                        if (job->scissor.count < V3D_JOB_MAX_SCISSORS) {
+-                                job->scissor.rects[job->scissor.count].min_x =
+-                                        v3d->scissor.minx;
+-                                job->scissor.rects[job->scissor.count].min_y =
+-                                        v3d->scissor.miny;
+-                                job->scissor.rects[job->scissor.count].max_x =
+-                                        v3d->scissor.maxx - 1;
+-                                job->scissor.rects[job->scissor.count].max_y =
+-                                        v3d->scissor.maxy - 1;
++                        /* A rect inside another adds nothing; past the last
++                         * place the last rect grows, which is still less than
++                         * every tile.
++                         */
++                        const uint32_t r[4] = {
++                                v3d->scissor.minx, v3d->scissor.miny,
++                                v3d->scissor.maxx - 1, v3d->scissor.maxy - 1,
++                        };
++                        uint32_t k = 0, n = job->scissor.count;
++                        while (k < n && !(r[0] >= job->scissor.rects[k].min_x &&
++                                          r[1] >= job->scissor.rects[k].min_y &&
++                                          r[2] <= job->scissor.rects[k].max_x &&
++                                          r[3] <= job->scissor.rects[k].max_y))
++                                k++;
++                        if (v3d->scissor.maxx <= v3d->scissor.minx ||
++                            v3d->scissor.maxy <= v3d->scissor.miny) {
++                                /* nothing is drawn */
++                        } else if (k == n && n < V3D_JOB_MAX_SCISSORS) {
++                                job->scissor.rects[n].min_x = r[0];
++                                job->scissor.rects[n].min_y = r[1];
++                                job->scissor.rects[n].max_x = r[2];
++                                job->scissor.rects[n].max_y = r[3];
+                                 job->scissor.count++;
+-                        } else {
+-                                job->scissor.disabled = true;
+-                                perf_debug("Too many scissor rects.");
++                        } else if (k == n) {
++                                job->scissor.rects[n - 1].min_x = MIN2(job->scissor.rects[n - 1].min_x, r[0]);
++                                job->scissor.rects[n - 1].min_y = MIN2(job->scissor.rects[n - 1].min_y, r[1]);
++                                job->scissor.rects[n - 1].max_x = MAX2(job->scissor.rects[n - 1].max_x, r[2]);
++                                job->scissor.rects[n - 1].max_y = MAX2(job->scissor.rects[n - 1].max_y, r[3]);
+                         }
+                 }
+         }
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index f74b4dea..089a9594 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -522,7 +522,24 @@ static bool
+ supertile_in_job_scissors(struct v3d_job *job,
+                           uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+-   if (job->scissor.disabled || job->scissor.count == 0)
++   if (job->scissor.disabled)
++      return true;
++
++   if (job->cover.any && !job->cover.lost) {
++           const uint32_t x0 = x * w / V3D_COVER_SQUARE;
++           const uint32_t x1 = MIN2((x * w + w - 1) / V3D_COVER_SQUARE, 63);
++           const uint32_t y1 = MIN2((y * h + h - 1) / V3D_COVER_SQUARE, 63);
++           if (x0 > 63)
++                   return false;
++           const uint64_t bits = BITFIELD64_RANGE(x0, x1 - x0 + 1);
++           for (uint32_t i = y * h / V3D_COVER_SQUARE; i <= y1; i++) {
++                   if (job->cover.row[i] & bits)
++                           return true;
++           }
++           return false;
++   }
++
++   if (job->scissor.count == 0)
+       return true;
+ 
+    const uint32_t min_x = x * w;

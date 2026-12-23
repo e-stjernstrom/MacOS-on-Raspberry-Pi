@@ -1,5 +1,10 @@
 #define _GNU_SOURCE
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_syswm.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
+#include <poll.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -95,7 +100,8 @@ static SDL_Texture *gpu_texture(SDL_Renderer *ren, const struct mg_shown *s, int
     EGLDisplay d = eglGetCurrentDisplay();
     if (!create || !destroy || !target || d == EGL_NO_DISPLAY) return NULL;
     const EGLint at[] = { EGL_WIDTH, (EGLint)s->w, EGL_HEIGHT, (EGLint)s->h,
-        EGL_LINUX_DRM_FOURCC_EXT, 0x34324258 /* XB24: red first, as the copy leaves it */, EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        s->gpu_mod ? 0x34324258 /* XB24: red first, as the copy leaves it */ : 0x34325258 /* XR24 */, EGL_DMA_BUF_PLANE0_FD_EXT, fd,
         EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)s->gpu_stride,
         EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(s->gpu_mod & 0xffffffffu),
         EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(s->gpu_mod >> 32), EGL_NONE };
@@ -133,7 +139,7 @@ static int gpu_ready(SDL_Renderer *ren, const struct mg_shown *s) {
     g_ggen = gen; g_gpid = s->pid;
     int pfd = (int)syscall(SYS_pidfd_open, (pid_t)s->pid, 0), ok = pfd >= 0;
     for (unsigned i = 0; ok && i < MG_GPU_BUFS; i++) {
-        int fd = (int)syscall(SYS_pidfd_getfd, pfd, s->gpu_fd[i], 0);
+        int fd = (int)syscall(SYS_pidfd_getfd, pfd, i < 3 ? s->gpu_fd[i] : s->gpu_fd3, 0);
         ok = fd >= 0 && (g_gtex[i] = gpu_texture(ren, s, fd)) != NULL;
         if (fd >= 0) close(fd);
     }
@@ -141,6 +147,185 @@ static int gpu_ready(SDL_Renderer *ren, const struct mg_shown *s) {
     if (!ok) gpu_drop();
     fprintf(stderr, "[hdmi-panel] frames %s\n", ok ? "straight from the GPU" : "through memory");
     return ok;
+}
+
+// ---- the display hardware reads the frame by itself ----
+// The Pi 5's display hardware (vc4) puts layers on the screen straight from memory: one is the frame malum_gpud left
+// (gpu_mod 0), another the mouse pointer. The GPU is not asked at all; drawing both with it took 23% of its time.
+// SDL has set the screen up and keeps doing keyboard and mouse; its own drawing stays as the way out.
+static struct {
+    int fd, state;  // state: 0 not tried, 1 ready, -1 not possible
+    uint32_t crtc, w, h;
+    struct plane { uint32_t id, fb, crtc, sx, sy, sw, sh, x, y, w, h; } pic, ptr;
+    uint32_t gen, pid, fb[MG_GPU_BUFS];
+    struct { uint32_t fb, handle; } cur[3];
+    unsigned cur_at;
+    int pending, live;  // pending: a change is under way; live: this is what the screen shows
+    unsigned next;
+} k = { .fd = -1 };
+
+static uint32_t prop(uint32_t obj, uint32_t type, const char *name, uint64_t *value) {
+    uint32_t id = 0;
+    drmModeObjectPropertiesPtr ps = drmModeObjectGetProperties(k.fd, obj, type);
+    for (uint32_t i = 0; ps && i < ps->count_props && !id; i++) {
+        drmModePropertyPtr p = drmModeGetProperty(k.fd, ps->props[i]);
+        if (p && !strcmp(p->name, name)) { id = p->prop_id; if (value) *value = ps->prop_values[i]; }
+        if (p) drmModeFreeProperty(p);
+    }
+    if (ps) drmModeFreeObjectProperties(ps);
+    return id;
+}
+
+static int layer_find(int crtc_at, uint64_t want, struct plane *o) {
+    drmModePlaneResPtr r = drmModeGetPlaneResources(k.fd);
+    o->id = 0;
+    for (uint32_t i = 0; r && i < r->count_planes && !o->id; i++) {
+        drmModePlanePtr p = drmModeGetPlane(k.fd, r->planes[i]);
+        uint64_t type = ~0ull;
+        if (p && (p->possible_crtcs & (1u << crtc_at)) && prop(p->plane_id, DRM_MODE_OBJECT_PLANE, "type", &type) && type == want &&
+            (!p->crtc_id || p->crtc_id == k.crtc)) o->id = p->plane_id;
+        if (p) drmModeFreePlane(p);
+    }
+    if (r) drmModeFreePlaneResources(r);
+    if (!o->id) return 0;
+    const char *n[] = { "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H" };
+    uint32_t *to[] = { &o->fb, &o->crtc, &o->sx, &o->sy, &o->sw, &o->sh, &o->x, &o->y, &o->w, &o->h };
+    for (unsigned i = 0; i < 10; i++) if (!(*to[i] = prop(o->id, DRM_MODE_OBJECT_PLANE, n[i], NULL))) return 0;
+    return 1;
+}
+
+static int scan_open(SDL_Window *win) {
+    if (k.state) return k.state > 0;
+    k.state = -1;
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (getenv("HDMI_PANEL_GPU") || !SDL_GetWindowWMInfo(win, &wm) || wm.subsystem != SDL_SYSWM_KMSDRM) return 0;
+    k.fd = wm.info.kmsdrm.drm_fd;
+    if (drmSetClientCap(k.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) || drmSetClientCap(k.fd, DRM_CLIENT_CAP_ATOMIC, 1)) return 0;
+    int at = -1;
+    drmModeResPtr r = drmModeGetResources(k.fd);
+    for (int i = 0; r && i < r->count_crtcs && at < 0; i++) {
+        drmModeCrtcPtr c = drmModeGetCrtc(k.fd, r->crtcs[i]);
+        if (c && c->mode_valid && c->buffer_id) { at = i; k.crtc = c->crtc_id; k.w = c->mode.hdisplay; k.h = c->mode.vdisplay; }
+        if (c) drmModeFreeCrtc(c);
+    }
+    if (r) drmModeFreeResources(r);
+    if (at < 0 || !layer_find(at, DRM_PLANE_TYPE_PRIMARY, &k.pic) || !layer_find(at, DRM_PLANE_TYPE_CURSOR, &k.ptr)) return 0;
+    k.state = 1;
+    return 1;
+}
+
+static uint32_t framebuffer(int fd, uint32_t w, uint32_t h, uint32_t pitch) {
+    uint32_t handle = 0, fb = 0;
+    if (drmPrimeFDToHandle(k.fd, fd, &handle)) return 0;
+    uint32_t hs[4] = { handle }, ps[4] = { pitch }, os[4] = { 0 };
+    if (drmModeAddFB2(k.fd, w, h, DRM_FORMAT_XRGB8888 /* blue first in memory */, hs, ps, os, &fb, 0)) fb = 0;
+    drmCloseBufferHandle(k.fd, handle);  // the framebuffer keeps the memory
+    return fb;
+}
+
+// 1 when the frames lie where the display hardware can read them
+static int scan_ready(SDL_Window *win, const struct mg_shown *s) {
+    const uint32_t gen = s->gpu_gen;
+    if (!gen || s->gpu_mod || !scan_open(win)) return 0;
+    if (gen == k.gen && s->pid == k.pid) return k.fb[0] != 0;
+    uint32_t old[MG_GPU_BUFS];
+    memcpy(old, k.fb, sizeof old);
+    memset(k.fb, 0, sizeof k.fb);
+    k.gen = gen; k.pid = s->pid;
+    int pfd = (int)syscall(SYS_pidfd_open, (pid_t)s->pid, 0), ok = pfd >= 0;
+    for (unsigned i = 0; ok && i < MG_GPU_BUFS; i++) {
+        int fd = (int)syscall(SYS_pidfd_getfd, pfd, i < 3 ? s->gpu_fd[i] : s->gpu_fd3, 0);
+        ok = fd >= 0 && (k.fb[i] = framebuffer(fd, s->w, s->h, s->gpu_stride)) != 0;
+        if (fd >= 0) close(fd);
+    }
+    if (pfd >= 0) close(pfd);
+    if (!ok) for (unsigned i = 0; i < MG_GPU_BUFS; i++) { if (k.fb[i]) drmModeRmFB(k.fd, k.fb[i]); k.fb[i] = 0; }
+    if (!k.live) for (unsigned i = 0; i < MG_GPU_BUFS; i++) if (old[i]) drmModeRmFB(k.fd, old[i]);
+    fprintf(stderr, "[hdmi-panel] frames %s\n", ok ? "read by the display hardware" : "not readable for the display hardware");
+    return ok;
+}
+
+static void flipped(int fd, unsigned frame, unsigned sec, unsigned usec, void *data) {
+    (void)fd; (void)frame; (void)sec; (void)usec;
+    if (data == &k) k.pending = 0;
+    else if (data) *(bool *)data = false;  // SDL's own last change: this is what its handler does
+}
+static void scan_events(int ms) {
+    struct pollfd p = { k.fd, POLLIN, 0 };
+    drmEventContext e = { .version = 2, .page_flip_handler = flipped };
+    if (poll(&p, 1, ms) > 0) drmHandleEvent(k.fd, &e);
+}
+
+// the pointer's picture (RGBA, colours already multiplied by the opacity) into memory for its layer
+static void scan_pointer(const uint8_t *px, uint32_t w, uint32_t h) {
+    struct drm_mode_create_dumb d = { .width = w, .height = h, .bpp = 32 };
+    struct drm_mode_map_dumb m = { 0 };
+    const unsigned at = (k.cur_at + 1) % 3;
+    if (drmIoctl(k.fd, DRM_IOCTL_MODE_CREATE_DUMB, &d)) return;
+    m.handle = d.handle;
+    uint8_t *to = drmIoctl(k.fd, DRM_IOCTL_MODE_MAP_DUMB, &m) ? MAP_FAILED : mmap(NULL, d.size, PROT_WRITE, MAP_SHARED, k.fd, (off_t)m.offset);
+    uint32_t hs[4] = { d.handle }, ps[4] = { d.pitch }, os[4] = { 0 }, fb = 0;
+    if (to != MAP_FAILED) {
+        for (uint32_t y = 0; y < h; y++) memcpy(to + (size_t)y * d.pitch, px + (size_t)y * w * 4, (size_t)w * 4);
+        munmap(to, d.size);
+        if (drmModeAddFB2(k.fd, w, h, DRM_FORMAT_ABGR8888, hs, ps, os, &fb, 0)) fb = 0;
+    }
+    drmCloseBufferHandle(k.fd, d.handle);
+    if (!fb) return;
+    if (k.cur[at].fb) drmModeRmFB(k.fd, k.cur[at].fb);  // two pointers ago: no longer on the screen
+    k.cur[at].fb = fb;
+    k.cur_at = at;
+}
+
+static void layer(drmModeAtomicReq *q, const struct plane *p, uint32_t fb, uint32_t sw, uint32_t sh, SDL_Rect at) {
+    drmModeAtomicAddProperty(q, p->id, p->fb, fb);
+    drmModeAtomicAddProperty(q, p->id, p->crtc, fb ? k.crtc : 0);
+    if (!fb) return;
+    drmModeAtomicAddProperty(q, p->id, p->sx, 0);
+    drmModeAtomicAddProperty(q, p->id, p->sy, 0);
+    drmModeAtomicAddProperty(q, p->id, p->sw, (uint64_t)sw << 16);
+    drmModeAtomicAddProperty(q, p->id, p->sh, (uint64_t)sh << 16);
+    drmModeAtomicAddProperty(q, p->id, p->x, (uint64_t)(int64_t)at.x);
+    drmModeAtomicAddProperty(q, p->id, p->y, (uint64_t)(int64_t)at.y);
+    drmModeAtomicAddProperty(q, p->id, p->w, (uint64_t)at.w);
+    drmModeAtomicAddProperty(q, p->id, p->h, (uint64_t)at.h);
+}
+
+// both layers from the next refresh of the screen on; 0 when the hardware would not
+static int scan_show(struct mg_shown *s, SDL_Rect cat, uint32_t cw, uint32_t ch) {
+    unsigned i;
+    do {  // malum_gpud keeps away from scan_next once it is said, unless it had passed already
+        i = __atomic_load_n(&s->gpu_now, __ATOMIC_SEQ_CST) % MG_GPU_BUFS;
+        __atomic_store_n(&s->scan_next, i + 1, __ATOMIC_SEQ_CST);
+    } while (i != __atomic_load_n(&s->gpu_now, __ATOMIC_SEQ_CST) % MG_GPU_BUFS);
+    const SDL_Rect all = { 0, 0, (int)k.w, (int)k.h };
+    drmModeAtomicReq *q = drmModeAtomicAlloc();
+    if (!q) return 0;
+    layer(q, &k.pic, k.fb[i], s->w, s->h, all);
+    const int seen = cat.w > 0 && cat.h > 0 && k.cur[k.cur_at].fb && cat.x < all.w && cat.y < all.h && cat.x + cat.w > 0 && cat.y + cat.h > 0;
+    layer(q, &k.ptr, seen ? k.cur[k.cur_at].fb : 0, cw, ch, cat);
+    const int rc = drmModeAtomicCommit(k.fd, q, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, &k), why = errno;
+    drmModeAtomicFree(q);
+    if (rc && why == EBUSY) return 2;  // the change before is not done: again in a moment
+    if (rc) {
+        fprintf(stderr, "[hdmi-panel] display hardware: %s; the GPU draws the picture again\n", strerror(why));
+        return 0;
+    }
+    k.pending = k.live = 1;
+    k.next = i + 1;
+    return 1;
+}
+static void scan_stop(void) {
+    if (!k.live) return;
+    for (unsigned i = 0; i < 50 && k.pending; i++) scan_events(2);
+    drmModeAtomicReq *q = drmModeAtomicAlloc();
+    if (q) {
+        layer(q, &k.ptr, 0, 0, 0, (SDL_Rect){ 0 });
+        drmModeAtomicCommit(k.fd, q, 0, NULL);
+        drmModeAtomicFree(q);
+    }
+    k.live = 0;
 }
 
 // the pixels in the file are only written while somebody asks for them
@@ -414,6 +599,34 @@ int main(int argc, char **argv) {
         SDL_Texture *gnow = NULL;
         static uint32_t gseq = 0;
         static int on_gpu = 0;
+        static uint32_t kimg = 0, kmoves = 0, kw = 0, kh = 0, kseq = 0, ktick = 0;
+        if (s && scan_ready(win, s)) {
+            struct mg_shown *sw = (struct mg_shown *)s;
+            if (!k.live) SDL_Delay(40), scan_events(0);  // SDL's last picture is through
+            const int was = k.pending;
+            scan_events(k.pending ? 2 : 0);
+            if (was && !k.pending) __atomic_store_n(&sw->scan_now, k.next, __ATOMIC_SEQ_CST);
+            if (k.pending) continue;
+            const uint32_t q = __atomic_load_n(&s->gpu_seq, __ATOMIC_ACQUIRE);
+            SDL_Rect at = { 0, 0, 0, 0 };
+            pthread_mutex_lock(&g_lock);
+            const int moved_ptr = g_cur_moves != kmoves;
+            if (g_cur && g_cur_img != kimg) { kimg = g_cur_img; kw = g_cur_w; kh = g_cur_h; scan_pointer(g_cur, kw, kh); }
+            kmoves = g_cur_moves;
+            if (g_cur_seen && g_cur_pw && g_cur_ph) {
+                at.x = g_cur_at.x * (int)k.w / g_cur_pw; at.y = g_cur_at.y * (int)k.h / g_cur_ph;
+                at.w = g_cur_at.w * (int)k.w / g_cur_pw; at.h = g_cur_at.h * (int)k.h / g_cur_ph;
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (k.live && q == kseq && !moved_ptr && ++ktick < 500) { SDL_Delay(2); continue; }
+            ktick = 0;
+            kseq = q;
+            const int done = scan_show(sw, at, kw, kh);
+            if (done == 2) { kseq = q - 1; SDL_Delay(1); }
+            if (done) { on_gpu = on_shared = 0; continue; }
+            k.state = -1;
+        }
+        scan_stop();
         if (s && gpu_ready(ren, s)) {
             const uint32_t q = __atomic_load_n(&s->gpu_seq, __ATOMIC_ACQUIRE);
             gnow = g_gtex[__atomic_load_n(&s->gpu_now, __ATOMIC_ACQUIRE) % MG_GPU_BUFS];

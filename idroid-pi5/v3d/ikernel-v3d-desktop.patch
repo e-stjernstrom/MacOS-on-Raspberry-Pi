@@ -104,6 +104,21 @@ index 0630827..dd89aaf 100644
        switch (req) {
          case 0x800c6502u: {  // SIOCSKEVFILT: the kernel event socket's filter
            if (wifi::enabled() && wifi::set_kev_filter(fd, a[2], &net_res)) return net_res;
+diff --git a/kernel/dtvdrm.h b/kernel/dtvdrm.h
+new file mode 100644
+index 0000000..0950c52
+--- /dev/null
++++ b/kernel/dtvdrm.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <fcntl.h>
++#include <unistd.h>
++static inline int dtvdrm_open(void) {
++    return open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++}
++static inline int dtvdrm_close(int fd) {
++    return close(fd);
++}
 diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
 index 8221100..4a89b20 100644
 --- a/kernel/hostlink.cpp
@@ -501,10 +516,68 @@ index 39c2eba..ad2dfd7 100644
        } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
          // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8
 diff --git a/kernel/isa_compat.cpp b/kernel/isa_compat.cpp
-index bf5dcc1..97dfca7 100644
+index bf5dcc1..586e029 100644
 --- a/kernel/isa_compat.cpp
 +++ b/kernel/isa_compat.cpp
-@@ -363,9 +363,21 @@ bool emulate(ucontext_t* uc) {
+@@ -117,9 +117,11 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
+   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
+ }
+ 
+-// PACGA Xd, Xn, Xm|SP.
+-bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+-  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
++// PACGA Xd, Xn, Xm|SP. `keyed`: SipHash, for the UDF form, which stands where the code is used as a hash or where the cores
++// do not agree on PACGA; else what the plain form computes (plain_forms.h), since one may check what the other made.
++bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd, bool keyed) {
++  const uint64_t n = rn == 31 ? 0 : m.regs[rn], x = rm == 31 ? m.sp : m.regs[rm];
++  if (rd != 31) m.regs[rd] = keyed ? generic_code(n, x) : plain_forms::plain_pacga(n, x);
+   m.pc += 4;
+   return true;
+ }
+@@ -130,20 +132,20 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+ // time. The shared cache has its plain forms already (tools/fwprep/cache.go); the programs, their
+ // frameworks and the GPU's Metal bundle have not, and nearly every function of theirs returns with
+ // one. So the first trap in a page of such an image rewrites the page: only the pages that run are
+-// copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
+-// plain form and go on being done in software.
++// copied, and only what the Mach-O header calls instructions is looked at. FJCVTZS has no plain form
++// and goes on being done in software.
+ plain_forms::CodeRanges g_ranges;
+ Lock g_ranges_lock;
+ 
+ plain_forms::Lacks lacks() {
+-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
++  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_generic_pac};
+ }
+ 
+ // The trap at pc: true when its page has been rewritten and the instruction is to run again.
+ bool rewrite_page(uint64_t pc) {
+   static uint32_t words[vm::kPage / 4];  // (under the lock)
+   const auto l = lacks();
+-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
++  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.generic_pac) return false;
+   Hold hold(g_ranges_lock);
+   if (!g_ranges.contains(pc)) return false;
+   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
+@@ -169,7 +171,7 @@ bool rewrite_page(uint64_t pc) {
+ // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
+ bool rewritten_meanwhile(uint64_t pc) {
+   const auto l = lacks();
+-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
++  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.generic_pac) return false;
+   Hold hold(g_ranges_lock);
+   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+ }
+@@ -310,7 +312,7 @@ void init() {
+     fatal("cannot initialize software PACGA key");
+   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
+     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+-         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
++         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA (plain PACGA 1)" : "",
+          g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+ }
+ 
+@@ -363,9 +365,21 @@ bool emulate(ucontext_t* uc) {
      g_cntpct.store(true, std::memory_order_relaxed);
      if (rewrite_page(m.pc)) return true;
    }
@@ -527,6 +600,24 @@ index bf5dcc1..97dfca7 100644
      const unsigned rt = insn & 31;
      if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
      m.pc += 4;
+@@ -374,7 +388,7 @@ bool emulate(ucontext_t* uc) {
+   // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+-    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
++    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31, true);
+   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
+@@ -382,7 +396,7 @@ bool emulate(ucontext_t* uc) {
+   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
+     return sha3(m, insn);
+   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u)
+-    return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
++    return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31, false);
+   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
+     return ldapr(m, insn);
+   if (g_address_pac && address_pac(m, insn)) return true;
 diff --git a/kernel/mach.cpp b/kernel/mach.cpp
 index 8342469..66604c7 100644
 --- a/kernel/mach.cpp
@@ -576,6 +667,103 @@ index 40167ac..e0b91f8 100644
    if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
    // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
    if (first_pid == 1) gpu::write_corevideo_alignment();
+diff --git a/kernel/malum_gpu_proto.h b/kernel/malum_gpu_proto.h
+new file mode 100644
+index 0000000..e41e243
+--- /dev/null
++++ b/kernel/malum_gpu_proto.h
+@@ -0,0 +1,91 @@
++/*
++ * Project Malum -- wire protocol between the WindowServer Metal plug-in (RavynV3DMetal, arm64e, freestanding) and the
++ * GPU daemon (malum_gpud, arm64, Mesa v3d + the HakiOS/DarwinTV Metal-over-Gallium library).
++ *
++ * The plug-in sends rendering commands to one daemon. PRESENT replies with the damaged rectangle written
++ * into MG_FB in the drawable's pixel format and at the shared row stride MG_FB_STRIDE. The plug-in copies it
++ * back into the drawable.
++ *
++ * Everything is little-endian and naturally aligned; every payload begins with its struct, then the byte runs the
++ * struct's *_len fields announce, in the order of the fields.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef MALUM_GPU_PROTO_H
++#define MALUM_GPU_PROTO_H
++#include <stdint.h>
++
++#define MG_SOCK                                                                                              \
++    "/opt/idroid/root/private/tmp/malum-gpu.sock" /* unused: WindowServer's sandbox refuses unix-socket connects (EPERM) */
++/* The transport: two FIFOs, which the sandbox treats as files. The daemon keeps MG_REQ open read-write (so a client's
++ * non-blocking write open succeeds exactly when the daemon runs) and answers on MG_REP. Every client begins with MG_HELLO,
++ * which resets the daemon's state. */
++#define MG_REQ "/opt/idroid/root/private/tmp/malum-gpu.req"
++#define MG_REP "/opt/idroid/root/private/tmp/malum-gpu.rep"
++#define MG_FB "/opt/idroid/root/private/tmp/malum-gpu.fb"
++#define MG_FB_STRIDE (4096u * 4u) /* bytes per row of the shared frame */
++#define MG_FB_ROWS 2304u
++#define MG_FB_SIZE ((size_t)MG_FB_STRIDE * MG_FB_ROWS)
++#define MG_MAGIC 0x4d475055u /* 'MGPU' */
++
++enum {
++    MG_HELLO = 1, /* empty for legacy clients or uint32_t feature mask; accepted bits in mg_reply.draws */
++    MG_PASS = 2,  /* a render pass begins on a target */
++    MG_TEX = 3,   /* texture contents (new or changed) */
++    MG_DRAW = 4,
++    MG_PRESENT = 5, /* finish the queued work, answer with the damage rectangle */
++    MG_REPLY = 6,
++    MG_TEX_RELEASE = 7, /* uint64_t texture ID, when MG_CAP_TEX_RELEASE was accepted */
++};
++
++#define MG_CAP_TEX_RELEASE (1u << 0)
++
++struct mg_hdr {
++    uint32_t magic, type, len, seq;
++};
++
++struct mg_pass {
++    uint64_t id;
++    uint32_t w, h, fmt, pitch;
++    uint32_t load; /* MTLLoadAction: 0 dont care, 1 load, 2 clear */
++    float clear[4];
++    uint32_t
++        init_len; /* bytes of initial contents that follow: only when the daemon has no such target and load == 1 */
++    uint32_t pad;
++};
++
++struct mg_tex {
++    uint64_t id;
++    uint32_t w, h, fmt, pitch;
++    uint32_t sw; /* MTLTextureSwizzleChannels, 0 for none */
++    uint32_t len;
++    uint32_t pad;
++};
++
++struct mg_draw {
++    char label[160];
++    uint32_t prim, start, count, indexed, itype, inst;
++    int32_t base_vertex;
++    uint32_t has_vp, has_sc;
++    float vp[6];
++    uint32_t sc[4];
++    uint32_t vb_len[16], fb_len[16]; /* bytes of each bound buffer, from its bound offset; 0: nothing bound */
++    uint32_t ft_kind[32]; /* 0 none, 1 a render target the daemon has, 2 a texture sent with MG_TEX */
++    uint64_t ft_id[32];
++    uint64_t rt_id; /* the render target the draw is for */
++    uint32_t ib_len;
++    uint32_t pad;
++};
++
++struct mg_present {
++    uint64_t id;
++    uint32_t w, h;         /* of the target */
++    uint32_t x, y, dw, dh; /* rectangle wanted; dw == 0: all of it */
++};
++
++struct mg_reply {
++    uint32_t status;     /* 0 ok */
++    uint32_t x, y, w, h; /* what was written to MG_FB */
++    uint32_t draws, drawn, refused;
++};
++
++#endif
 diff --git a/kernel/mig.cpp b/kernel/mig.cpp
 index b7f4a2a..a74e314 100644
 --- a/kernel/mig.cpp
@@ -606,6 +794,44 @@ index b7f4a2a..a74e314 100644
        return 0;
      }
      case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
+diff --git a/kernel/plain_forms.h b/kernel/plain_forms.h
+index 66834d9..1dd3b34 100644
+--- a/kernel/plain_forms.h
++++ b/kernel/plain_forms.h
+@@ -9,8 +9,14 @@
+ 
+ namespace idroid::plain_forms {
+ 
++// PACGA Xd, Xn, Xm on a processor without it: a code only its own process makes and checks again, so any function of the two
++// values does that is the same everywhere: Xm ^ Xn << 32, one plain instruction (EOR Xd, Xm, Xn, LSL #32). CoreFoundation
++// makes two such codes at every look at an object; a trap for each was a sixth of what WindowServer did.
++// start-macos.sh writes the same instruction into the shared cache; it looks for the words "plain PACGA 1" in ikernel.
++inline uint64_t plain_pacga(uint64_t n, uint64_t m) { return m ^ n << 32; }
++
+ struct Lacks {
+-  bool address_pac, rcpc, cntpct;
++  bool address_pac, rcpc, cntpct, generic_pac = false;
+ };
+ 
+ // The plain form of w, which does what ikernel does for it in software where the address keys are
+@@ -37,6 +43,8 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
+     }
+   }
+   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
++  if (lacks.generic_pac && (w & 0xffe0fc00u) == 0x9ac03000u && ((w >> 16) & 31) != 31)  // (31 is SP there, zero in EOR)
++    return 0xca008000u | (w >> 5 & 31) << 16 | (w >> 16 & 31) << 5 | (w & 31);
+   if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0
+   return 0;
+ }
+@@ -45,7 +53,7 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
+ inline bool is_plain(uint32_t w) {
+   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
+          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
+-         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
++         (w & 0xffe0fc00u) == 0xca008000u || (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
+ }
+ 
+ // Protected by the caller's lock. Keep only complete instruction words.
 diff --git a/kernel/proc.cpp b/kernel/proc.cpp
 index ca58329..04fe171 100644
 --- a/kernel/proc.cpp
@@ -760,6 +986,527 @@ index ca58329..04fe171 100644
    const char* added[18];
    const int nadded = guest_env(gpath, added);
    char** envp = copy_strings(a[2], added, nadded);
+diff --git a/kernel/v3d_bridge.cpp b/kernel/v3d_bridge.cpp
+new file mode 100644
+index 0000000..ccd3159
+--- /dev/null
++++ b/kernel/v3d_bridge.cpp
+@@ -0,0 +1,484 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_bridge.h"
++
++#include <drm/v3d_drm.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++#include "iosurface.h"
++#include "log.h"
++#include "vm.h"
++
++namespace idroid::v3d {
++
++namespace {
++
++constexpr int32_t kOk = 0;
++constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2u);
++constexpr int32_t kNoMem = static_cast<int32_t>(0xe00002bdu);
++constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0u);
++constexpr int32_t kIoErr = static_cast<int32_t>(0xe00002cau);
++constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7u);
++
++struct BoInfo {
++  uint32_t handle = 0;
++  uint32_t gpu_va = 0;
++  uint64_t size = 0;
++  uint64_t mmap_off = 0;
++  void* host_cpu = nullptr;
++  uint32_t iosurface_id = 0;
++  void* iosurface_base = nullptr;
++  size_t copy_len = 0;
++  std::vector<uint64_t> guest_vas;  // where the program has it mapped
++};
++
++struct RavynV3dInfoOut {
++  uint32_t hubIdent0, hubIdent1, hubIdent2, hubIdent3;
++  uint32_t coreIdent0, coreIdent1, coreIdent2;
++  uint32_t ver, iprev, totalQpus, vaWidth, paWidth, boardRev;
++  uint32_t armCurHz, armMeasHz, armMaxHz;
++  uint32_t v3dCurHz, v3dMeasHz, v3dMaxHz;
++  uint32_t tempMilliC, throttled;
++  uint32_t selfTestPass, selfTestMBps;
++  uint32_t csdSelfTestPass, csdGflopsX10;
++  uint32_t fbBlitAvgUs;
++  uint64_t fbBlits, tfuJobs, clJobs, csdJobs;
++};
++
++struct V3dTfuJobReq {
++  uint32_t icfg, iia, iis, ica, iua, ioa, ios, ioc;
++  uint32_t coef[4];
++};
++
++struct V3dClJobReq {
++  uint32_t bclStart, bclEnd;
++  uint32_t rclStart, rclEnd;
++  uint32_t qma, qms, qts;
++};
++
++struct V3dCsdJobReq {
++  uint32_t cfg[7];
++  uint32_t cfg7;
++};
++
++struct RavynClBatchReq {
++  uint32_t bcl_start, bcl_end;
++  uint32_t rcl_start, rcl_end;
++  uint32_t qma, qms, qts;
++  uint32_t pre_sync_count, post_sync_count;
++  uint32_t pre_sync_handles[32];
++  uint32_t post_sync_handles[4];
++};
++
++bool g_enabled = false;
++char g_dev_path[256] = "/dev/dri/renderD128";
++uint32_t g_panel_w = 1024;
++uint32_t g_panel_h = 640;
++
++std::mutex g_mu;
++int g_fd = -1;
++uint32_t g_fb_handle = 0;
++std::unordered_map<uint32_t, BoInfo> g_bos;
++uint64_t g_tfu_jobs = 0, g_cl_jobs = 0, g_csd_jobs = 0;
++
++uint64_t now_us() {
++  timespec ts{};
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
++}
++
++bool ensure_fd() {
++  if (g_fd >= 0) return true;
++  g_fd = open(g_dev_path, O_RDWR | O_CLOEXEC);
++  if (g_fd < 0) {
++    logf("v3d: open(%s) failed: %s", g_dev_path, strerror(errno));
++    return false;
++  }
++  logf("v3d: opened %s (fd=%d)", g_dev_path, g_fd);
++  return true;
++}
++
++uint32_t find_bo_by_va(uint32_t va) {
++  if (!va) return 0;
++  for (const auto& [h, b] : g_bos) {
++    if (va >= b.gpu_va && va < b.gpu_va + b.size) return h;
++  }
++  return 0;
++}
++
++bool create_bo_locked(uint64_t req_size, uint32_t iosurface_id, void* iosurf_base, size_t copy_len,
++                      BoInfo* out_bo) {
++  if (!ensure_fd()) return false;
++  const uint64_t aligned = ((req_size ? req_size : 4096ULL) + vm::kPage - 1ULL) & ~(vm::kPage - 1ULL);
++  drm_v3d_create_bo cbo{};
++  cbo.size = static_cast<__u32>(aligned);
++  if (ioctl(g_fd, DRM_IOCTL_V3D_CREATE_BO, &cbo) != 0) {
++    logf("v3d: CREATE_BO(%llu) failed: %s", (unsigned long long)aligned, strerror(errno));
++    return false;
++  }
++  drm_v3d_mmap_bo mbo{};
++  mbo.handle = cbo.handle;
++  if (ioctl(g_fd, DRM_IOCTL_V3D_MMAP_BO, &mbo) != 0) {
++    drm_gem_close gc{cbo.handle, 0};
++    ioctl(g_fd, DRM_IOCTL_GEM_CLOSE, &gc);
++    return false;
++  }
++  void* cpu = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, static_cast<off_t>(mbo.offset));
++  if (cpu == MAP_FAILED) cpu = nullptr;
++
++  BoInfo info;
++  info.handle = cbo.handle;
++  info.gpu_va = cbo.offset;
++  info.size = aligned;
++  info.mmap_off = mbo.offset;
++  info.host_cpu = cpu;
++  info.iosurface_id = iosurface_id;
++  info.iosurface_base = iosurf_base;
++  info.copy_len = copy_len;
++  if (cpu && iosurf_base && copy_len) {
++    memcpy(cpu, iosurf_base, copy_len <= aligned ? copy_len : aligned);
++  }
++  g_bos[info.handle] = info;
++  if (out_bo) *out_bo = info;
++  return true;
++}
++
++void sync_to_gpu_locked(uint32_t handle) {
++  auto it = g_bos.find(handle);
++  if (it == g_bos.end()) return;
++  BoInfo& b = it->second;
++  if (b.iosurface_id && b.host_cpu && b.iosurface_base && b.copy_len) {
++    memcpy(b.host_cpu, b.iosurface_base, b.copy_len <= b.size ? b.copy_len : b.size);
++  }
++}
++
++void sync_from_gpu_locked(uint32_t handle) {
++  auto it = g_bos.find(handle);
++  if (it == g_bos.end()) return;
++  BoInfo& b = it->second;
++  if (b.iosurface_id && b.host_cpu && b.iosurface_base && b.copy_len) {
++    memcpy(b.iosurface_base, b.host_cpu, b.copy_len <= b.size ? b.copy_len : b.size);
++  }
++}
++
++void wait_bo_locked(uint32_t handle) {
++  if (!handle || g_fd < 0) return;
++  drm_v3d_wait_bo wb{};
++  wb.handle = handle;
++  wb.timeout_ns = 2000000000ULL;
++  ioctl(g_fd, DRM_IOCTL_V3D_WAIT_BO, &wb);
++}
++
++std::vector<uint32_t> all_handles_locked() {
++  std::vector<uint32_t> hs;
++  hs.reserve(g_bos.size());
++  for (const auto& [h, _] : g_bos) hs.push_back(h);
++  return hs;
++}
++
++uint64_t get_param_locked(uint32_t p) {
++  if (!ensure_fd()) return 0;
++  drm_v3d_get_param gp{};
++  gp.param = p;
++  if (ioctl(g_fd, DRM_IOCTL_V3D_GET_PARAM, &gp) != 0) return 0;
++  return gp.value;
++}
++
++}  // namespace
++
++void enable(const char* dev_path) {
++  g_enabled = true;
++  if (dev_path && *dev_path) snprintf(g_dev_path, sizeof g_dev_path, "%s", dev_path);
++}
++
++bool active() { return g_enabled; }
++
++void set_panel_dims(uint32_t w, uint32_t h) {
++  if (w && h) { g_panel_w = w; g_panel_h = h; }
++}
++
++bool open_client() {
++  std::lock_guard<std::mutex> lk(g_mu);
++  return ensure_fd();
++}
++
++void close_client() {}
++
++int32_t call_method(uint32_t selector,
++                    const std::vector<uint64_t>& scalars_in,
++                    const std::string& struct_in,
++                    std::vector<uint64_t>& scalars_out,
++                    std::string& struct_out) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  if (!ensure_fd()) return kIoErr;
++
++  switch (selector) {
++    case 0: {  // GET_INFO
++      if (struct_out.size() < sizeof(RavynV3dInfoOut)) struct_out.resize(sizeof(RavynV3dInfoOut));
++      RavynV3dInfoOut info{};
++      info.hubIdent1 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_HUB_IDENT1));
++      info.hubIdent2 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_HUB_IDENT2));
++      info.hubIdent3 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_HUB_IDENT3));
++      info.coreIdent0 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_CORE0_IDENT0));
++      info.coreIdent1 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_CORE0_IDENT1));
++      info.coreIdent2 = static_cast<uint32_t>(get_param_locked(DRM_V3D_PARAM_V3D_CORE0_IDENT2));
++      info.ver = 71;
++      info.iprev = 7;
++      info.totalQpus = 16;
++      info.vaWidth = 32;
++      info.paWidth = 40;
++      info.armCurHz = 2800000000u;
++      info.armMaxHz = 2800000000u;
++      info.v3dCurHz = 1000000000u;
++      info.v3dMaxHz = 1000000000u;
++      info.selfTestPass = 1;
++      info.csdSelfTestPass = 1;
++      info.tfuJobs = g_tfu_jobs;
++      info.clJobs = g_cl_jobs;
++      info.csdJobs = g_csd_jobs;
++      memcpy(struct_out.data(), &info, sizeof(info));
++      struct_out.resize(sizeof(info));
++      return kOk;
++    }
++    case 1: {  // SET_CLOCKS
++      if (scalars_out.size() >= 2) {
++        scalars_out[0] = scalars_in.size() > 0 ? scalars_in[0] : 2800;
++        scalars_out[1] = scalars_in.size() > 1 ? scalars_in[1] : 1000;
++      }
++      return kOk;
++    }
++    case 2: {  // CREATE_BO
++      if (scalars_in.empty() || scalars_out.size() < 3) return kBadArg;
++      BoInfo bo;
++      if (!create_bo_locked(scalars_in[0], 0, nullptr, 0, &bo)) return kNoMem;
++      scalars_out[0] = bo.handle;
++      scalars_out[1] = bo.gpu_va;
++      scalars_out[2] = bo.size;
++      return kOk;
++    }
++    case 3: {  // FREE_BO
++      if (scalars_in.empty()) return kBadArg;
++      uint32_t h = static_cast<uint32_t>(scalars_in[0]);
++      auto it = g_bos.find(h);
++      if (it == g_bos.end()) return kNotFound;
++      if (it->second.host_cpu) munmap(it->second.host_cpu, it->second.size);
++      // The program's own mapping too: left in place it kept the memory after the handle was closed, and GPU
++      // memory is pinned. WindowServer lost 2 GB of 4 to this within ten minutes.
++      for (uint64_t va : it->second.guest_vas) vm::release(va, it->second.size);
++      drm_gem_close gc{h, 0};
++      ioctl(g_fd, DRM_IOCTL_GEM_CLOSE, &gc);
++      g_bos.erase(it);
++      return kOk;
++    }
++    case 4: {  // SUBMIT_TFU
++      if (struct_in.size() < sizeof(V3dTfuJobReq)) return kBadArg;
++      V3dTfuJobReq req{};
++      memcpy(&req, struct_in.data(), sizeof(req));
++      drm_v3d_submit_tfu tfu{};
++      tfu.icfg = req.icfg;
++      tfu.iia = req.iia;
++      tfu.iis = req.iis;
++      tfu.ica = req.ica;
++      tfu.iua = req.iua;
++      tfu.ioa = req.ioa;
++      tfu.ios = req.ios;
++      tfu.v71.ioc = req.ioc;
++      memcpy(tfu.coef, req.coef, sizeof(tfu.coef));
++      uint32_t out_h = find_bo_by_va(req.ioa);
++      uint32_t in_h = find_bo_by_va(req.iia);
++      uint32_t c_h = find_bo_by_va(req.ica);
++      uint32_t u_h = find_bo_by_va(req.iua);
++      tfu.bo_handles[0] = out_h;
++      int idx = 1;
++      if (in_h && in_h != out_h) tfu.bo_handles[idx++] = in_h;
++      if (c_h && c_h != out_h && c_h != in_h && idx < 4) tfu.bo_handles[idx++] = c_h;
++      if (u_h && u_h != out_h && u_h != in_h && u_h != c_h && idx < 4) tfu.bo_handles[idx++] = u_h;
++      for (int k = 0; k < 4; ++k) {
++        if (tfu.bo_handles[k]) sync_to_gpu_locked(tfu.bo_handles[k]);
++      }
++      uint64_t t0 = now_us();
++      if (ioctl(g_fd, DRM_IOCTL_V3D_SUBMIT_TFU, &tfu) != 0) {
++        logf("v3d: SUBMIT_TFU failed: %s (ioa=%#x iia=%#x)", strerror(errno), req.ioa, req.iia);
++        return kIoErr;
++      }
++      if (out_h) {
++        wait_bo_locked(out_h);
++        sync_from_gpu_locked(out_h);
++      }
++      g_tfu_jobs++;
++      if (!scalars_out.empty()) scalars_out[0] = now_us() - t0;
++      return kOk;
++    }
++    case 5: {  // SUBMIT_CL
++      if (struct_in.size() < sizeof(V3dClJobReq)) return kBadArg;
++      V3dClJobReq req{};
++      memcpy(&req, struct_in.data(), sizeof(req));
++      auto hs = all_handles_locked();
++      if (hs.empty()) return kBadArg;
++      for (uint32_t h : hs) sync_to_gpu_locked(h);
++      drm_v3d_submit_cl cl{};
++      cl.bcl_start = req.bclStart;
++      cl.bcl_end = req.bclEnd;
++      cl.rcl_start = req.rclStart;
++      cl.rcl_end = req.rclEnd;
++      cl.qma = req.qma;
++      cl.qms = req.qms;
++      cl.qts = req.qts;
++      cl.bo_handles = reinterpret_cast<__u64>(hs.data());
++      cl.bo_handle_count = static_cast<__u32>(hs.size());
++      uint64_t t0 = now_us();
++      if (ioctl(g_fd, DRM_IOCTL_V3D_SUBMIT_CL, &cl) != 0) {
++        logf("v3d: SUBMIT_CL failed: %s", strerror(errno));
++        return kIoErr;
++      }
++      wait_bo_locked(hs.back());
++      g_cl_jobs++;
++      if (!scalars_out.empty()) scalars_out[0] = now_us() - t0;
++      return kOk;
++    }
++    case 6: {  // SUBMIT_CSD
++      if (struct_in.size() < sizeof(V3dCsdJobReq)) return kBadArg;
++      V3dCsdJobReq req{};
++      memcpy(&req, struct_in.data(), sizeof(req));
++      auto hs = all_handles_locked();
++      if (hs.empty()) return kBadArg;
++      drm_v3d_submit_csd csd{};
++      memcpy(csd.cfg, req.cfg, sizeof(csd.cfg));
++      csd.coef[0] = req.cfg7;
++      csd.bo_handles = reinterpret_cast<__u64>(hs.data());
++      csd.bo_handle_count = static_cast<__u32>(hs.size());
++      uint64_t t0 = now_us();
++      if (ioctl(g_fd, DRM_IOCTL_V3D_SUBMIT_CSD, &csd) != 0) {
++        logf("v3d: SUBMIT_CSD failed: %s", strerror(errno));
++        return kIoErr;
++      }
++      wait_bo_locked(hs.back());
++      g_csd_jobs++;
++      if (!scalars_out.empty()) scalars_out[0] = now_us() - t0;
++      return kOk;
++    }
++    case 7: {  // CACHE_SYNC
++      if (scalars_in.empty()) return kBadArg;
++      uint32_t h = static_cast<uint32_t>(scalars_in[0]);
++      wait_bo_locked(h);
++      sync_from_gpu_locked(h);
++      return kOk;
++    }
++    case 8: {  // IMPORT_IOSURFACE
++      if (scalars_in.empty() || scalars_out.size() < 3) return kBadArg;
++      uint32_t sid = static_cast<uint32_t>(scalars_in[0]);
++      iosurface::Props props{};
++      void* base = nullptr;
++      if (!iosurface::hold(sid, &props, &base) || !base) return kNotFound;
++      size_t bytes = props.alloc_size ? props.alloc_size : (props.bytes_per_row * props.height);
++      BoInfo bo;
++      bool ok = create_bo_locked(bytes, sid, base, bytes, &bo);
++      iosurface::unhold(sid);
++      if (!ok) return kNoMem;
++      scalars_out[0] = bo.handle;
++      scalars_out[1] = bo.gpu_va;
++      scalars_out[2] = bo.size;
++      return kOk;
++    }
++    case 9: {  // GET_FB_INFO
++      if (scalars_out.size() < 5) return kBadArg;
++      scalars_out[0] = 0;
++      scalars_out[1] = g_panel_w;
++      scalars_out[2] = g_panel_h;
++      scalars_out[3] = g_panel_w * 4;
++      scalars_out[4] = static_cast<uint64_t>(g_panel_w) * g_panel_h * 4ULL;
++      return kOk;
++    }
++    case 10: {  // GET_FB_GPU_VA
++      if (scalars_out.size() < 3) return kBadArg;
++      if (!g_fb_handle) {
++        BoInfo bo;
++        uint64_t sz = static_cast<uint64_t>(g_panel_w) * g_panel_h * 4ULL;
++        if (!create_bo_locked(sz, 0, nullptr, 0, &bo)) return kNoMem;
++        g_fb_handle = bo.handle;
++      }
++      const BoInfo& fb = g_bos[g_fb_handle];
++      scalars_out[0] = fb.handle;
++      scalars_out[1] = fb.gpu_va;
++      scalars_out[2] = fb.size;
++      return kOk;
++    }
++    case 11: {  // SUBMIT_CL_BATCH
++      if (struct_in.size() < sizeof(RavynClBatchReq)) return kBadArg;
++      RavynClBatchReq req{};
++      memcpy(&req, struct_in.data(), sizeof(req));
++      for (uint32_t i = 0; i < req.pre_sync_count && i < 32; ++i) {
++        sync_to_gpu_locked(req.pre_sync_handles[i]);
++      }
++      auto hs = all_handles_locked();
++      if (hs.empty()) return kBadArg;
++      drm_v3d_submit_cl cl{};
++      cl.bcl_start = req.bcl_start;
++      cl.bcl_end = req.bcl_end;
++      cl.rcl_start = req.rcl_start;
++      cl.rcl_end = req.rcl_end;
++      cl.qma = req.qma;
++      cl.qms = req.qms;
++      cl.qts = req.qts;
++      cl.bo_handles = reinterpret_cast<__u64>(hs.data());
++      cl.bo_handle_count = static_cast<__u32>(hs.size());
++      uint64_t t0 = now_us();
++      if (ioctl(g_fd, DRM_IOCTL_V3D_SUBMIT_CL, &cl) != 0) {
++        logf("v3d: SUBMIT_CL_BATCH failed: %s (bcl=%#x..%#x rcl=%#x..%#x)",
++             strerror(errno), req.bcl_start, req.bcl_end, req.rcl_start, req.rcl_end);
++        return kIoErr;
++      }
++      uint32_t wait_h = (req.post_sync_count > 0 && req.post_sync_handles[0]) ? req.post_sync_handles[0] : hs.back();
++      wait_bo_locked(wait_h);
++      for (uint32_t i = 0; i < req.post_sync_count && i < 4; ++i) {
++        sync_from_gpu_locked(req.post_sync_handles[i]);
++      }
++      g_cl_jobs++;
++      if (!scalars_out.empty()) scalars_out[0] = now_us() - t0;
++      return kOk;
++    }
++    default:
++      return kUnsupported;
++  }
++}
++
++int32_t map_memory(uint32_t memory_type, uint64_t* addr_out, uint64_t* size_out) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  if (!ensure_fd()) return kIoErr;
++  uint32_t handle = memory_type;
++  if (memory_type == 0xFB00u) {
++    if (!g_fb_handle) {
++      BoInfo bo;
++      uint64_t sz = static_cast<uint64_t>(g_panel_w) * g_panel_h * 4ULL;
++      if (!create_bo_locked(sz, 0, nullptr, 0, &bo)) return kNoMem;
++      g_fb_handle = bo.handle;
++    }
++    handle = g_fb_handle;
++  }
++  auto it = g_bos.find(handle);
++  if (it == g_bos.end()) return kNotFound;
++  BoInfo& bo = it->second;
++  uint64_t guest_va = vm::allocate(bo.size);
++  if (!guest_va) return kNoMem;
++  void* m = mmap(reinterpret_cast<void*>(guest_va), bo.size, PROT_READ | PROT_WRITE,
++                 MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(bo.mmap_off));
++  if (m == MAP_FAILED) {
++    vm::release(guest_va, bo.size);
++    return kIoErr;
++  }
++  bo.guest_vas.push_back(guest_va);
++  *addr_out = guest_va;
++  *size_out = bo.size;
++  return kOk;
++}
++
++}  // namespace idroid::v3d
+diff --git a/kernel/v3d_bridge.h b/kernel/v3d_bridge.h
+new file mode 100644
+index 0000000..e986847
+--- /dev/null
++++ b/kernel/v3d_bridge.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace idroid::v3d {
++
++void enable(const char* dev_path);
++bool active();
++void set_panel_dims(uint32_t w, uint32_t h);
++
++bool open_client();
++void close_client();
++
++int32_t call_method(uint32_t selector,
++                    const std::vector<uint64_t>& scalars_in,
++                    const std::string& struct_in,
++                    std::vector<uint64_t>& scalars_out,
++                    std::string& struct_out);
++
++int32_t map_memory(uint32_t memory_type, uint64_t* addr_out, uint64_t* size_out);
++
++}  // namespace idroid::v3d
 diff --git a/kernel/vm.cpp b/kernel/vm.cpp
 index 287a5cf..5953661 100644
 --- a/kernel/vm.cpp

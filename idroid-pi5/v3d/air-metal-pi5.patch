@@ -1,4 +1,3 @@
-diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
 --- a/src/compiler/air/air_metal.c
 +++ b/src/compiler/air/air_metal.c
 @@ -52,6 +52,7 @@
@@ -428,7 +427,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
     void *blend, *dsa, *rast, *rast_scissor, *velem;
     /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
      * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
-@@ -7510,6 +7734,185 @@
+@@ -7510,6 +7734,228 @@
     return cso;
  }
  
@@ -439,6 +438,49 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
 +      render->inline_data[i] = data[i];
 +      render->inline_size[i] = data[i] ? size[i] : 0;
 +   }
++}
++
++/* How far into each bound buffer a stage reads. Code that never runs is counted too, so this is never too small. */
++static void
++buffer_reads(const struct air_shader_info *info, nir_shader *nir, unsigned reads[16])
++{
++   for (unsigned i = 0; i < 16; i++)
++      reads[i] = 0;
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
++      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->index < 16)
++         reads[r->index] = ~0u;
++   }
++   nir_shader *s = nir_shader_clone(NULL, nir);
++   bool p = false;
++   NIR_PASS(p, s, nir_opt_copy_prop);
++   NIR_PASS(p, s, nir_opt_constant_folding);
++   bool all = false;
++   nir_foreach_function_impl(impl, s) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (in->intrinsic != nir_intrinsic_load_ubo)
++               continue;
++            if (!nir_src_is_const(in->src[0])) {
++               all = true;
++               continue;
++            }
++            unsigned slot = nir_src_as_uint(in->src[0]);
++            if (slot >= 16)
++               continue;
++            unsigned bytes = in->def.num_components * (in->def.bit_size == 1 ? 32 : in->def.bit_size) / 8;
++            /* 16 more: a narrow or unaligned load is made of the whole words around it */
++            unsigned end = nir_src_is_const(in->src[1]) ? nir_src_as_uint(in->src[1]) + bytes + 16 : ~0u;
++            reads[slot] = MAX2(reads[slot], end);
++         }
++      }
++   }
++   ralloc_free(s);
++   for (unsigned i = 0; all && i < 16; i++)
++      reads[i] = ~0u;
 +}
 +
 +/* The loads an integer condition is computed from, through integer arithmetic only: the opcodes and
@@ -614,7 +656,32 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
  /* A pipeline's stage given back: deleted when no other pipeline has it (make_stage_cso). */
  static void
  release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
-@@ -8851,11 +9254,14 @@
+@@ -7902,7 +8348,7 @@
+                  offsetof(struct rwa_render_shape, color_blend_count) == 1048,
+               "struct rwa_render_shape is not the shape metal_driver.m asserts: a field "
+               "was added in the middle, or only one of the two copies was rebuilt");
+-static_assert(sizeof(struct rwa_render_info) == 116 &&
++static_assert(sizeof(struct rwa_render_info) == 244 &&
+                  offsetof(struct rwa_render_info, vertex_argbuf_mask) == 100 &&
+                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
+               "struct rwa_render_info is not the shape metal_driver.m asserts, and this "
+@@ -8691,6 +9137,7 @@
+       goto fail;
+    }
+    slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
++   buffer_reads(&render->finfo, fs, out.fragment_reads);
+    count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
+                    &out.fragment_textures, &out.fragment_samplers);
+    out.fragment_writes_depth = fragment_writes_depth(fs) ? 1 : 0;
+@@ -8800,6 +9247,7 @@
+        * attribute nothing reads has no fetch to configure.
+        */
+       slot_shapes(vs, render->vert_slots, render->vert_compare_sampler);
++      buffer_reads(&render->vinfo, vs, out.vertex_reads);
+       unsigned vtex = 0, vsamp = 0;
+       count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
+       render->generated_vertex = false;
+@@ -8851,11 +9299,14 @@
     lib_pipe_enter();
     locked = true;
     double t_cso = cost_now_ms();
@@ -632,7 +699,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
        goto fail;
     t_cso = cost_now_ms();
     render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
-@@ -9083,6 +9489,13 @@
+@@ -9083,6 +9534,13 @@
        pipe->bind_vs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_VERTEX, render->vs_cso);
     }
@@ -646,7 +713,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
     if (render->fs_cso) {
        pipe->bind_fs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_FRAGMENT, render->fs_cso);
-@@ -9216,6 +9629,14 @@
+@@ -9216,6 +9674,14 @@
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  char *why, size_t why_size)
  {
@@ -661,7 +728,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
     struct rwa_device *device = render->device;
     struct pipe_context *pipe = device->pipe;
     const char *fname = render->finfo.entry_point ? render->finfo.entry_point
-@@ -9510,7 +9931,9 @@
+@@ -9510,7 +9976,9 @@
      * description held by value in the framebuffer state (no create_surface, no reference to
      * give back): the texture, its format, level 0 and layer 0.
      */
@@ -672,7 +739,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
      * drivers take the pass's sample count off the attachments instead
      * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
      * field left at zero that happens to mean "one sample" is a thing to be found out by
-@@ -9518,7 +9941,7 @@
+@@ -9518,7 +9986,7 @@
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                          .nr_cbufs = draw->color_count,
@@ -681,7 +748,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
     for (unsigned i = 0; i < draw->color_count; i++) {
        fb.cbufs[i].texture = draw->color[i]->res;
        fb.cbufs[i].format = TEXFMT(draw->color[i]);
-@@ -9589,7 +10012,7 @@
+@@ -9589,7 +10057,7 @@
     pipe->bind_rasterizer_state(pipe, rast);
     pipe->bind_vs_state(pipe, render->vs_cso);
     void *probe_fs = (probe_flags() & 2) ? probe_white_fs(device) : NULL;
@@ -690,7 +757,7 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -9829,7 +10252,7 @@
+@@ -9829,7 +10297,7 @@
         * finish metal_sync=1 waits for does. (The black ground once laid to its absence was a run
         * too short to reach the fourth frame: Documentation/metal-glass.md. The phone's GPU is not
         * touched.) */
@@ -699,7 +766,6 @@ diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
           pipe->flush(pipe, NULL, 0);
     }
  
-diff --git a/src/compiler/air/air_metal.h b/src/compiler/air/air_metal.h
 --- a/src/compiler/air/air_metal.h
 +++ b/src/compiler/air/air_metal.h
 @@ -629,6 +629,8 @@
@@ -725,7 +791,16 @@ diff --git a/src/compiler/air/air_metal.h b/src/compiler/air/air_metal.h
  /* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
  void rwa_draw_wait(int wait);
  /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
-@@ -1474,6 +1483,10 @@
+@@ -1060,6 +1069,8 @@
+ 	 */
+ 	unsigned blend_enabled_mask;
+ 	unsigned color_write_masks;
++	/* how many bytes of each bound buffer the stage can read: 0 none, ~0u not known (an address computed at run time) */
++	unsigned vertex_reads[16], fragment_reads[16];
+ };
+ 
+ /*
+@@ -1474,6 +1485,10 @@
  	float depth_bias, depth_slope_scale, depth_bias_clamp;
  };
  

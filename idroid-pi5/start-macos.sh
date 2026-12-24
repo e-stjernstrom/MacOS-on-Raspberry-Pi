@@ -14,6 +14,17 @@ GPU_MODE="${GPU_MODE:-hybrid}"; GPU_MODE="${GPU_MODE%$'\r'}"
 SCREEN="${SCREEN:-2560x1440@220}"; SCREEN="${SCREEN%$'\r'}"
 [[ "$SCREEN" =~ ^[0-9]{3,4}x[0-9]{3,4}(@[0-9]{3})?$ ]] || { echo "bad SCREEN '$SCREEN', using 1920x1080@160"; SCREEN=1920x1080@160; }
 
+# macOS's Wi-Fi menu works the Pi's own Wi-Fi through wifi-link.py and NetworkManager. WIFI=0 in idroid.txt: only the ready
+# connection, shown as Ethernet; the same where there is no wireless card or no NetworkManager.
+WIFI="${WIFI:-1}"; WIFI="${WIFI%$'\r'}"
+card() { ls -d /sys/class/net/*/wireless >/dev/null 2>&1; }
+if [ "$WIFI" != 0 ] && systemctl -q is-enabled NetworkManager; then for i in $(seq 16); do card && break; sleep .5; done; fi  # early in the boot
+if [ "$WIFI" != 0 ] && { ! card || ! systemctl -q is-enabled NetworkManager; }; then WIFI=0; echo "wifi: no card or no NetworkManager"; fi
+MACOS_DHCP="${MACOS_DHCP:-1}"
+# an ikernel that does not answer macOS's question for an address: the old way, a written address and Ethernet
+grep -aq "macOS asked for an address" /usr/local/bin/ikernel || { WIFI=0; MACOS_DHCP=0; }
+export WIFI MACOS_DHCP
+pkill -f '^python3 /opt/idroid/wifi-link.py' 2>/dev/null || true
 pkill -f 'bash -c.*malum_gpud' 2>/dev/null || true  # the restart loops first
 pkill -f 'bash -c.*gpu-host ended' 2>/dev/null || true
 for p in /proc/[0-9]*; do
@@ -72,6 +83,7 @@ if have != want:
 PYEOF
 
 R=/opt/idroid/root
+export WIFI="${WIFI:-1}"
 # Programs that were made unrunnable (mode 000) but kept their entry in launchd's list: whoever asks one of them waits for
 # ever, Finder's icon thread for one. What Finder needs runs again; the others leave the list, so asking fails at once.
 python3 - $R << 'PYEOF' || echo "services: the list could not be changed"
@@ -81,11 +93,13 @@ RUN = ("System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.ap
        "System/Library/Frameworks/QuickLook.framework/Versions/A/Resources/quicklookd.app/Contents/MacOS/quicklookd",
        "System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService",
        "System/Library/Frameworks/FileProvider.framework/Support/fileproviderd",
-       "System/Library/PrivateFrameworks/DoNotDisturbServer.framework/Support/donotdisturbd")
+       "System/Library/PrivateFrameworks/DoNotDisturbServer.framework/Support/donotdisturbd",
+       "System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent")
 for r in RUN:
     f = os.path.join(root, r)
     if os.path.isfile(f): os.chmod(f, 0o755)
-DROP = ("com.apple.wifi.WiFiAgent", "com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
+WIFI = os.environ.get("WIFI", "1") != "0"
+DROP = (*(() if WIFI else ("com.apple.wifi.WiFiAgent", "com.apple.airportd")), "com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
         "com.apple.calaccessd", "com.apple.mediaremoted", "com.apple.siriactionsd", "dev.idroid.front",
         # (not com.apple.BTServer.cloudpairing: the sound program audiomxd asks for it without a pause when it is missing)
         # some 30 MB each for things this machine has not: Game Center (its sign-in page also covers the board of Chess),
@@ -100,7 +114,9 @@ gone = [k for k, j in jobs.items() if j.get("Label") in DROP]
 for k in gone: del jobs[k]
 # Jobs that were left out although others ask for them again and again: coreauthd asks for biometrickitd without a pause
 # sysextd: programs with a system extension (firewalls, VPNs) ask for it; it starts only when asked, so it costs nothing before
-BACK = {"LaunchDaemons": ("com.apple.biometrickitd", "com.apple.sysextd")}
+# airportd is macOS's Wi-Fi service, WiFiAgent its menu's helper: it looks for networks and shows the password window
+BACK = {"LaunchDaemons": ("com.apple.biometrickitd", "com.apple.sysextd", *(("com.apple.airportd",) if WIFI else ())),
+        "LaunchAgents": ("com.apple.wifi.WiFiAgent",) if WIFI else ()}
 back = 0
 for folder, labels in BACK.items():
     for l in labels:
@@ -291,6 +307,11 @@ if [ "$GPU_MODE" = "v3d" ]; then
   fi
 fi
 
+NET=()
+if [ "$WIFI" != 0 ]; then  # ikernel makes the socket; only root may use it, for passwords pass through
+  install -d -m 700 /run/idroid; rm -f /run/idroid/wifi.sock; NET=(--wifi-socket /run/idroid/wifi.sock)
+  setsid python3 /opt/idroid/wifi-link.py /run/idroid/wifi.sock </dev/null >/opt/idroid/wifi-link.log 2>&1 &
+fi
 if [ "$GPU_MODE" = "v3d" ]; then
   setsid python3 /opt/idroid/mac-web-panel.py \
     --panel-host 127.0.0.1 --panel-port 27042 \
@@ -340,6 +361,7 @@ if [ "$GPU_MODE" = "v3d" ]; then
     ${ICONS[@]+"${ICONS[@]}"} \
     --panel "$SCREEN" \
     --panel-port 27042 \
+    ${NET[@]+"${NET[@]}"} \
     --refresh "$REFRESH" \
     /sbin/launchd \
     </dev/null >/opt/idroid/ikernel.log 2>&1 &
@@ -372,6 +394,7 @@ else
     $V3D_FLAG \
     --panel "$SCREEN" \
     --panel-port 27042 \
+    ${NET[@]+"${NET[@]}"} \
     --refresh 30 \
     /sbin/launchd \
     </dev/null >/opt/idroid/ikernel.log 2>&1 &

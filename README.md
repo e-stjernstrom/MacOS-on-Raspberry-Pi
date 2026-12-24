@@ -40,6 +40,8 @@ Booting **unmodified macOS 27.2.1 (`26B131`, `MacBookAir10,1`)** natively on a *
 │   ├── hdmi-panel.c                              # 71 KB native C/SDL2 KMS/DRM fullscreen HDMI viewer (Ctrl+Alt+Q exits)
 │   ├── start-macos.sh                            # Clean launcher (gpu-host + web panel + ikernel)
 │   ├── webkit-plain.py                           # Web pages: takes an instruction the Pi lacks out of the code WebKit writes
+│   ├── wifi-link.py                              # macOS's Wi-Fi menu -> NetworkManager on the Pi (scan, join, on/off)
+│   ├── set-network.py / sound-link.py            # Name servers and address for macOS; macOS's sound -> USB, Bluetooth or HDMI
 │   ├── systemd/
 │   │   ├── idroid-macos.service                  # Auto-boot macOS 27.2.1 on power-on
 │   │   └── idroid-hdmi.service                   # Auto-attach fullscreen HDMI viewer
@@ -100,6 +102,13 @@ sudo /opt/idroid/start-macos.sh
   ```bash
   sudo systemctl enable --now idroid-macos.service idroid-hdmi.service
   ```
+
+### Wi-Fi from the macOS menu
+Click the Wi-Fi icon in macOS, choose a network, type its password. The Pi joins it through NetworkManager, and macOS gets the new address.
+- It needs the `ikernel` of the branch `pi5-v3d` and NetworkManager on the Pi.
+- **Wi-Fi off in macOS switches the Pi's Wi-Fi off. A remote connection (SSH) over Wi-Fi ends then.**
+- `WIFI=0` in `/boot/firmware/idroid.txt` goes back to the old way: macOS sees the ready connection as Ethernet.
+- Tested with a made-up radio on another computer (menu, passwords, WPA2, WPA3, on and off). On a Pi 5: address, scan, joins through NetworkManager. The menu on the Pi's own desktop is not tested yet.
 
 ## Hardware V3D 7.1.7 Hybrid GPU Support
 

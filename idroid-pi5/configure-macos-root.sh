@@ -55,7 +55,7 @@ RUN = ("System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.ap
 for r in RUN:  # an earlier version of this script switched these off
     f = os.path.join(root, r)
     if os.path.isfile(f): os.chmod(f, 0o755)
-DROP = ("com.apple.wifi.WiFiAgent", "com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
+DROP = ("com.apple.studentd", "com.apple.wifip2pd", "com.apple.duetexpertd",
         "com.apple.calaccessd", "com.apple.mediaremoted", "com.apple.siriactionsd", "com.apple.audiomxd")
 p = os.path.join(root, "System/Library/xpc/launchd.plist")
 d = plistlib.load(open(p, "rb")); jobs = d["LaunchDaemons"]

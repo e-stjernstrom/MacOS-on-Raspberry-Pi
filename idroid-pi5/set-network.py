@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Gives macOS's network card (en0) the address the Pi has now.
+"""Sets how macOS's network card (en0) gets its address.
 
 macOS cannot ask the router itself: Linux holds the DHCP port, and carries macOS's connections over
-its own network. So the address, router and DNS servers are written into macOS's settings before it
-starts, as iDroid's tools/fwprep/macnet.go does on a phone. A service somebody set by hand stays.
+its own network. ikernel answers macOS's DHCP request with the address, router and DNS servers Linux
+has at that moment (kernel/dhcp.cpp), so macOS is left on "Using DHCP" and follows when Linux changes
+to another network. With MACOS_DHCP=0 the present address is written into macOS's settings before it
+starts instead, as iDroid's tools/fwprep/macnet.go does on a phone. A service somebody set by hand stays.
 
   set-network.py MACOS_ROOT [SECONDS_TO_WAIT_FOR_A_NETWORK]
 """
@@ -47,24 +49,37 @@ def main():
     if not os.path.exists(path):
         print("network: macOS has not made its settings yet; it gets them at the next start")
         return
-    net = network(float(sys.argv[2]) if len(sys.argv) > 2 else 0)
-    if not net:
+    ask = os.environ.get("MACOS_DHCP", "1").strip() != "0"
+    # With DHCP there is nothing to wait for: macOS asks until Linux has an address.
+    net = network(0 if ask else float(sys.argv[2]) if len(sys.argv) > 2 else 0)
+    if not net and not ask:
         print("network: the Pi has none, macOS's settings stay as they are")
         return
-    addr, mask, router = net
+    addr, mask, router = net or (None, None, None)
     with open(path, "rb") as f:
         doc = plistlib.load(f)
     before = plistlib.dumps(doc)
+    # en0 is the Pi's Wi-Fi when wifi-link.py works it (WIFI=1), and macOS calls it so; a name somebody gave stays.
+    wifi = os.environ.get("WIFI", "1").strip() != "0"
+    old, new, hardware = ("Ethernet", "Wi-Fi", "AirPort") if wifi else ("Wi-Fi", "Ethernet", "Ethernet")
     for s in doc.get("NetworkServices", {}).values():
         if s.get("Interface", {}).get("DeviceName") != "en0":
             continue
+        s["Interface"].update(Hardware=hardware, UserDefinedName=new)
+        if s.get("UserDefinedName") == old:
+            s["UserDefinedName"] = new
         v4 = s.get("IPv4", {})
         if not (v4.get("ConfigMethod") == "DHCP" or v4.get(MARK)):
+            continue
+        d = s.setdefault("DNS", {})
+        if ask:
+            s["IPv4"] = {"ConfigMethod": "DHCP"}
+            if d.get(MARK_DNS) and d.get("ServerAddresses") == d.pop(MARK_DNS):
+                del d["ServerAddresses"]
             continue
         s["IPv4"] = {"ConfigMethod": "Manual", "Addresses": [addr], "SubnetMasks": [mask], MARK: True}
         if router:
             s["IPv4"]["Router"] = router
-        d = s.setdefault("DNS", {})
         if not d.get("ServerAddresses") or d.get("ServerAddresses") == d.get(MARK_DNS):
             d["ServerAddresses"] = d[MARK_DNS] = dns(router)
     if plistlib.dumps(doc) != before:
@@ -74,7 +89,7 @@ def main():
         os.chmod(path + ".new", st.st_mode & 0o777)
         os.chown(path + ".new", st.st_uid, st.st_gid)
         os.replace(path + ".new", path)
-    print("network:", addr, mask, router, dns(router))
+    print("network:", "macOS asks for its address (DHCP), now" if ask else "written into macOS's settings:", addr, mask, router, dns(router))
 
 
 main()

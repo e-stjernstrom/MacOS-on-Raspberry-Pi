@@ -63,7 +63,9 @@ echo "=== [5/6] Building 71 KB direct HDMI KMS/DRM viewer + installing web panel
 mkdir -p /opt/idroid /opt/idroid/gpu/bin /opt/idroid/gpu/lib
 install -m 755 "$SCRIPT_DIR/mac-web-panel.py" /opt/idroid/mac-web-panel.py
 install -m 755 "$SCRIPT_DIR/start-macos.sh" /opt/idroid/start-macos.sh
-install -m 755 "$SCRIPT_DIR/webkit-plain.py" /opt/idroid/webkit-plain.py
+for f in webkit-plain.py learn-shaders.py set-network.py sound-link.py wifi-link.py; do
+  install -m 755 "$SCRIPT_DIR/$f" "/opt/idroid/$f"
+done
 install -m 644 "$SCRIPT_DIR/hdmi-panel.c" /opt/idroid/hdmi-panel.c
 gcc -O2 -Wall -I"$SCRIPT_DIR/v3d" -I/usr/include/libdrm /opt/idroid/hdmi-panel.c -o /opt/idroid/hdmi-panel $(sdl2-config --cflags --libs) -ldrm -lEGL -lGLESv2 -lpthread -lm
 

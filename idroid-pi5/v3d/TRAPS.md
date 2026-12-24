@@ -61,6 +61,10 @@ GPU time per frame of one recording, pictures compared pixel by pixel:
 | Every buffer bound as SSBO counts as written, so each draw was a job of its own. Only shaders with `writes_memory` need that (`mesa-v3d-read-only-ssbo.patch`). 41 jobs became 13 | 30.5 ms | 9.4 ms |
 | CoreAnimation gives no scissor, so all tiles were loaded and stored. The daemon works out the touched 64-pixel squares (`mesa-v3d-partial-tiles.patch`). Whole recording | 7.8 s | 3.6 s |
 
+- **Each small change drew the whole screen.** The display did not say that it has no compressed framebuffer, so CoreAnimation expected one,
+  got a linear one, and made a new framebuffer for every frame. ikernel now answers `IOMFBCompressionSupport = 0` (branch `pi5-v3d` of the
+  iDroid fork). Draws in a frame: typing a letter 240 before, 65 after; moving the pointer 112 before, 30 after. Check it with
+  `/tmp/malum-draws`.
 - `resource_copy_region` copies **with the CPU**, 30 to 130 ms for 2560x1440. `blit` runs on the GPU.
 - A copy of the whole screen by the TFU takes 6 ms. Only changed squares are copied. `MALUM_CHECK=1` compares every copy; `MALUM_CHECK=2` breaks
   copies on purpose and must report errors.

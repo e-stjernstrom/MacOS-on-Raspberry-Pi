@@ -394,10 +394,10 @@ if [ "$GPU_MODE" = "v3d" ]; then
   rm -f /opt/idroid/root/private/tmp/idroid-settled
   # The file settled says: the login is over. That is when the GPU program has its shaders, the Dock has run for 5 s and the
   # processor had two calm seconds, or 40 s without. Not earlier: macOS empties /private/tmp at its start, and the file went with it.
-  setsid bash -c 'from=$(stat -c %s "$0" 2>/dev/null || echo 0); calm=0; warm=0
+  setsid bash -c 'calm=0; warm=0
     busy() { read -r _ a b c d _ < /proc/stat; sleep 1; read -r _ e f g h _ < /proc/stat; echo $((100 * (e+f+g-a-b-c) / (e+f+g+h-a-b-c-d+1))); }
     for n in $(seq 1 170); do b=$(busy)
-      [ $warm = 1 ] || { command tail -c +$((from + 1)) "$0" | grep -aq "^warmed " && warm=1; }
+      [ $warm = 1 ] || { grep -aq "^warmed " "$0" && warm=1; } # the log is new at each start
       d=$(pgrep -x Dock | head -1); [ -n "$d" ] && d=$(ps -o etimes= -p "$d")
       if [ $warm = 1 ] && [ "${d:-0}" -ge 5 ] && [ "$b" -lt 70 ]; then calm=$((calm + 1)); else calm=0; fi
       { [ $calm -ge 2 ] || { [ $warm = 1 ] && [ "${d:-0}" -ge 40 ]; }; } && break

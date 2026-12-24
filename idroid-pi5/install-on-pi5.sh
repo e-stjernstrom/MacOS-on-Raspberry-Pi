@@ -66,6 +66,7 @@ echo "=== [5/6] Building 71 KB direct HDMI KMS/DRM viewer + installing web panel
 mkdir -p /opt/idroid /opt/idroid/gpu/bin /opt/idroid/gpu/lib
 install -m 755 "$SCRIPT_DIR/mac-web-panel.py" /opt/idroid/mac-web-panel.py
 install -m 755 "$SCRIPT_DIR/start-macos.sh" /opt/idroid/start-macos.sh
+install -m 755 "$SCRIPT_DIR/gpu/patch-guest-bundle.py" /opt/idroid/patch-guest-bundle.py
 for f in webkit-plain.py learn-shaders.py set-network.py sound-link.py wifi-link.py mac-admin.py power-end.sh; do
   install -m 755 "$SCRIPT_DIR/$f" "/opt/idroid/$f"
 done

@@ -76,22 +76,26 @@ Both are pictures of the running Pi, only made smaller. apple.com opened as well
 
 ## Where the drawing process spends its time
 
-`touch /tmp/malum-prof`, wait, remove the file: `malum_gpud` then writes where its drawing thread was in each millisecond of processor
-time. Weather was open.
+`touch /tmp/malum-prof`, wait, remove the file: `malum_gpud` then writes where its drawing thread was at each kernel tick (4 ms) of
+processor time. Weather was open, four times ten seconds:
 
-```text
-1166 samples
- 53.8% library                 from util_resource_copy_region 63%, library 23%, rwa_texture_read 6%
- 15.4% v3d_store_tiled_image   from v3d_resource_transfer_unmap 100%
-  8.2% v3d_load_tiled_image    from v3d_resource_transfer_map 100%
-  2.2% on_draw                 from on_draw 73%, dispatch 26%
-```
+| Run | Samples | In libraries and system calls | Largest function of its own |
+| --- | --- | --- | --- |
+| 1 | 654 | 43.3 % | `on_draw` 4.6 % |
+| 2 | 626 | 40.4 % | `on_draw` 6.5 % |
+| 3 | 634 | 42.7 % | `on_draw` 4.4 % |
+| 4 | 597 | 43.7 % | `on_draw` 5.4 % |
 
-So most of its processor time goes into copying pictures, not into preparing draws. **This is not repaired yet.**
+`/proc` says 25 % of one core for this thread (19 % user, 6 % system). No single function of its own stands out.
+
+An earlier run counted 1166 samples, most of them in copies of pictures by the processor. A different build of the guest graphics
+bundle was installed for a test at that time. With the normal bundle such copies did not show up in any of the four runs. That the
+bundle was the cause is likely, but was not tested by itself.
 
 ## What does not work, or was not measured
 
-- **Weather:** the cities show their weather. The large area on the right stays empty, and the app keeps one processor core busy.
+- **Weather:** the page of a city appears after a click on it, and the app uses 17 to 27 % of a core instead of a full one
+  (`gpu/patch-guest-bundle.py`). The empty right side was not compared with the old driver in the same steps.
 - **Screen saver:** its movie is decoded in hardware, but the picture stays black.
 - The corners of a window that becomes inactive are about 9 % too dark until the next larger redraw.
 - Not measured: scrolling and video in Safari, WebGL, long use, a Pi with 8 GB, other screens.

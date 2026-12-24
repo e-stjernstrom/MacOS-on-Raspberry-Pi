@@ -1325,18 +1325,34 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
         dirty_full(rt);
 }
 
-/* With the file /tmp/malum-prof: where the drawing thread is, asked each millisecond of its processor time. The file
- * /tmp/malum-prof.bin gets the code's place in memory, then the address and its caller for each sample; tools/pi/prof.py
- * counts them by function. */
-static struct { uint64_t pc, lr; } *prof_at;
+/* With the file /tmp/malum-prof: where the drawing thread is, asked at each tick of its processor time (the kernel's tick,
+ * 4 ms with HZ=250, not the millisecond asked for). The file /tmp/malum-prof.bin gets the code's place in memory, then for
+ * each sample the address, its caller, and the nearest caller in this program; malum-prof.maps gets the libraries' places.
+ * tools/pi/prof.py counts them by function. */
+static struct { uint64_t pc, lr, own; } *prof_at;
+static uint64_t prof_stack[2];
+extern char __executable_start, etext;
 static volatile unsigned prof_n;
 #define PROF_MAX 60000
+/* follows the frames of the stack, never outside it, to the first address in this program */
+static uint64_t prof_own(const mcontext_t *m) {
+    const uint64_t lo = (uint64_t)(uintptr_t)&__executable_start, hi = (uint64_t)(uintptr_t)&etext;
+    if (m->pc >= lo && m->pc < hi) return m->pc;
+    if (m->regs[30] >= lo && m->regs[30] < hi) return m->regs[30];
+    uint64_t fp = m->regs[29];
+    for (int i = 0; i < 32 && fp >= m->sp && fp >= prof_stack[0] && fp + 16 <= prof_stack[1] && !(fp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+        if (f[1] >= lo && f[1] < hi) return f[1];
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    return 0;
+}
 static void prof_tick(int sig, siginfo_t *si, void *uc) {
     (void)sig, (void)si;
     const mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
-    if (prof_n < PROF_MAX) prof_at[prof_n].pc = m->pc, prof_at[prof_n].lr = m->regs[30], prof_n++;
+    if (prof_n < PROF_MAX) prof_at[prof_n].pc = m->pc, prof_at[prof_n].lr = m->regs[30], prof_at[prof_n].own = prof_own(m), prof_n++;
 }
-extern char __executable_start;
 static void prof_poll(void) {
     static timer_t timer;
     static int on;
@@ -1345,6 +1361,11 @@ static void prof_poll(void) {
     struct itimerspec every = {{0, want ? 1000000 : 0}, {0, want ? 1000000 : 0}};
     if (want) {
         if (!prof_at && !(prof_at = malloc(PROF_MAX * sizeof *prof_at))) return;
+        pthread_attr_t at;
+        void *low = NULL;
+        size_t len = 0;
+        if (!pthread_getattr_np(pthread_self(), &at)) pthread_attr_getstack(&at, &low, &len), pthread_attr_destroy(&at);
+        prof_stack[0] = (uint64_t)(uintptr_t)low, prof_stack[1] = prof_stack[0] + len;
         struct sigaction sa = {.sa_sigaction = prof_tick, .sa_flags = SA_SIGINFO | SA_RESTART};
         sigaction(SIGRTMIN + 3, &sa, NULL);
         struct sigevent ev = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGRTMIN + 3};
@@ -1358,6 +1379,11 @@ static void prof_poll(void) {
         const uint64_t base = (uint64_t)(uintptr_t)&__executable_start;
         if (f) {
             fwrite(&base, sizeof base, 1, f);
+            FILE *in = fopen("/proc/self/maps", "r"), *out = fopen("/tmp/malum-prof.maps", "w");
+            char line[512];
+            while (in && out && fgets(line, sizeof line, in)) if (strstr(line, "r-xp")) fputs(line, out);
+            if (in) fclose(in);
+            if (out) fclose(out);
             fwrite(prof_at, sizeof *prof_at, prof_n, f);
             fclose(f);
         }

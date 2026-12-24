@@ -97,7 +97,7 @@ def reset(alsa):
 
 class Card:
     def __init__(self, name, plays, rate):
-        self.p, self.plays, self.rate = ctypes.c_void_p(), plays, rate
+        self.p, self.plays, self.rate, self.breaks = ctypes.c_void_p(), plays, rate, 0
         r = A.snd_pcm_open(ctypes.byref(self.p), name.encode(), 0 if plays else 1, 0)
         if r < 0: raise OSError(f"{name}: {A.snd_strerror(r).decode()}")
         r = A.snd_pcm_set_params(self.p, 2, 3, 2, rate, 1, int((BUFFER if plays else 0.06) * 1e6))  # S16_LE, one after the other, stereo
@@ -115,12 +115,13 @@ class Card:
             n = A.snd_pcm_writei(self.p, b[at:], (len(b) - at) // 4)
             if n >= 0: at += n * 4
             elif A.snd_pcm_recover(self.p, int(n), 1) < 0: raise OSError(A.snd_strerror(int(n)).decode())
-            else: self.begin()  # it had run out
+            else: self.breaks += 1; self.begin()  # it had run out
 
     def read(self):
         b = ctypes.create_string_buffer(self.rate // 200 * 4)
         n = A.snd_pcm_readi(self.p, b, self.rate // 200)  # 5 ms
         if n < 0:
+            self.breaks += 1
             if A.snd_pcm_recover(self.p, int(n), 1) < 0: raise OSError(A.snd_strerror(int(n)).decode())
             return b""
         return b.raw[:n * 4]
@@ -135,7 +136,7 @@ class Card:
 class FakeCard:
     """plays at 200 millionths faster than told, as a real card might"""
     def __init__(self, name, plays, rate):
-        self.f, self.rate, self.t, self.n = open(name, "ab") if plays else None, rate, time.monotonic(), rate * CUSHION
+        self.breaks = 0; self.f, self.rate, self.t, self.n = open(name, "ab") if plays else None, rate, time.monotonic(), rate * CUSHION
 
     def write(self, b): self.f.write(b); self.f.flush(); self.n += len(b) // 4
     def ahead(self): return self.n / self.rate - (time.monotonic() - self.t) * 1.0002
@@ -203,7 +204,7 @@ class Link:
             else: say("cannot be used:", why); return
             say(name, "starts")
             try: s.sendall(struct.pack("<I", READY)); (self.play if plays else self.record)(s, card, number)
-            finally: card.close(); say(name, "ends")
+            finally: card.close(); say(name, "ends,", card.breaks, "breaks", f"least {card.least * 1000:.0f} ms ahead" if getattr(card, "least", None) is not None else "")
         except (OSError, struct.error) as e:
             if e.args: say(e)
         finally:
@@ -221,6 +222,7 @@ class Link:
             now, waiting = time.monotonic(), array.array("i", [0])
             ahead = card.ahead()
             if ahead is None: continue
+            card.least = min(getattr(card, "least", ahead), ahead)
             fcntl.ioctl(s, termios.FIONREAD, waiting)
             mean += (ahead + waiting[0] / 4 / card.rate - mean) * .02
             if now - looked > 2:

@@ -365,6 +365,14 @@ if [ "$GPU_MODE" = "v3d" ]; then
     # one shared block of memory may be larger than the 64 MB the kernel allows by default
     echo 1024 > /sys/module/udmabuf/parameters/size_limit_mb 2>/dev/null || true
   fi
+  # The applications' Metal driver describes pipelines with buffers of unknown contents too (Weather's sky); once for each new bundle.
+  GUEST=/opt/idroid/root/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics
+  if [ -f /opt/idroid/patch-guest-bundle.py ] && [ "$GUEST" -nt /opt/idroid/.guest-bundle-done ]; then
+    if python3 /opt/idroid/patch-guest-bundle.py "$GUEST" "$GUEST.new"; then
+      cmp -s "$GUEST" "$GUEST.new" && rm -f "$GUEST.new" || { chmod 644 "$GUEST.new"; mv "$GUEST.new" "$GUEST"; }
+    fi
+    touch /opt/idroid/.guest-bundle-done
+  fi
   if [ -n "$APP_METAL" ] && [ -x "$HOST" ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
     # When it loses the GPU it ends and is started again; the programs that drew with it end too, and macOS starts its own again
     # What it has translated and compiled is kept here: a system service has no HOME, and without one each start does it all again

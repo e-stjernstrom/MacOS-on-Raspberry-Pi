@@ -912,7 +912,16 @@
      if (logIdx) {
          char tmp[96];
          snprintf(tmp, sizeof(tmp), "commit #%d OK", logIdx);
-@@ -5306,6 +5631,12 @@
+@@ -5233,6 +5558,8 @@
+ - (void)waitUntilCompleted { }
+ - (NSUInteger)status { return _status; }
+ - (NSUInteger)protectionOptions { return 0; }
++/* called for each command buffer; without it each call built an NSInvocation */
++- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+ - (void)setResponsibleProcess:(int)pid { (void)pid; }
+ - (double)kernelStartTime { return 0.0; }
+ - (double)kernelEndTime { return _gpuDurationSec; }
+@@ -5306,6 +5633,12 @@
      if (!gDev.conn) {
          if (IOServiceOpen(port, mach_task_self(), 0, &gDev.conn) != KERN_SUCCESS) { [self release]; return nil; }
      }
@@ -925,7 +934,7 @@
      IORegistryEntryGetRegistryEntryID(port, &gDev.registryID);
      struct RavynV3dInfoOut info;
      size_t sz = sizeof(info);
-@@ -5443,10 +5774,9 @@
+@@ -5443,10 +5776,9 @@
      RavynV3DMTLTexture *tex = [[RavynV3DMTLTexture alloc] init];
      tex->_device = self; tex->_conn = gDev.conn;
      tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf; tex->_bytesLen = bytes;
@@ -939,7 +948,7 @@
      if (wantHwBo && gDev.conn) {
          uint64_t in1 = bytes, out3[3] = {0, 0, 0}; uint32_t oc = 3;
          if (IOConnectCallScalarMethod(gDev.conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
-@@ -5466,9 +5796,25 @@
+@@ -5466,9 +5798,25 @@
      ravyn_tex_register(tex);
      return tex;
  }
@@ -965,7 +974,7 @@
      uint32_t sid = IOSurfaceGetID(iosurface);
      /* Direct zero-copy userspace IOSurface mapping (plus lazy V3D MMU import via Selector 8
       * in ravyn_tex_ensure_gpu_va) so both CPU and VideoCore VII share physical RAM zero-copy! */
-@@ -5664,9 +6010,18 @@
+@@ -5664,9 +6012,18 @@
      return dss;
  }
  - (id)newSamplerStateWithDescriptor:(id)desc {

@@ -30,8 +30,8 @@ State of 24 December 2026, on a Pi 5 with 4 GB and a 2560x1440 screen.
 | Desktop on the Pi's GPU (`GPU_MODE=v3d`) | Works. The Dock's grey background needs a second start of the Dock, which happens by itself |
 | Finder, Terminal, Calculator, TextEdit, System Settings, Contacts, Font Book | Open and work |
 | Chess, Maps, Photos, Music and about 40 more of Apple's apps | Opened once each in a survey with the version before the last merge |
-| Weather | Its large particle shader stopped the machine. Repaired in the driver, not tested again on the Pi |
-| Safari | Pages load after the repair of the missing instructions. Not tested for a long time on the Pi |
+| Weather | Opens and shows the cities with their weather. The large area on the right stays empty, and the app keeps one processor core busy |
+| Safari | example.com, Wikipedia and apple.com open, five tabs together. Not tested: long use, scrolling speed, video, WebGL |
 | Network | Works. macOS's Wi-Fi menu scans, joins and switches the Pi's radio |
 | Sound | USB, Bluetooth or HDMI, chosen on the Linux side. No microphone |
 | HDMI, keyboard, mouse | Work. A browser can show and control the desktop too |

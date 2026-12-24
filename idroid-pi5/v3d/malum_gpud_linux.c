@@ -1113,6 +1113,8 @@ static int draw_box(const struct mg_draw *m, const uint8_t *data, const struct t
     return 1;
 }
 
+static int watch_x = -1, watch_y; /* with the file /tmp/malum-pixel ("X Y"): the draws that change that pixel */
+
 static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex *rt, struct rcache *rc) {
     char why[1024] = "";
     const struct pipe_ent *pe = rc->pipeline;
@@ -1299,6 +1301,16 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
         note(m->label, why);
         return;
     }
+    if (watch_x >= 0 && rt->w > watch_x && rt->h > watch_y && rt->w >= 1920) { /* which draw changes one pixel; slow, for looking only */
+        static uint8_t was[4];
+        uint8_t px[4] = {0};
+        const unsigned o3[3] = {(unsigned)watch_x, (unsigned)watch_y, 0}, s3[3] = {1, 1, 1};
+        if (!rwa_texture_read(rt->t, 0, 0, o3, s3, px, 4, why, sizeof why) && memcmp(px, was, 4)) {
+            printf("P %s -> %u: %02x%02x%02x%02x, box %d %u,%u %ux%u\n", strrchr(m->label, '.') ? strrchr(m->label, '.') + 1 : m->label, (unsigned)rt->id, px[0], px[1], px[2],
+                   px[3], boxed, boxed ? box[0] : m->sc[0], boxed ? box[1] : m->sc[1], boxed ? box[2] : m->sc[2], boxed ? box[3] : m->sc[3]);
+            memcpy(was, px, 4);
+        }
+    }
     td = now_ms() - td;
     if (td > 200) printf("slow draw %s fmt %u: %.0f ms\n", m->label, rt->fmt, td);
     dirty_since_finish = 1;
@@ -1311,6 +1323,47 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
         dirty_add(rt, (long)m->vp[0], (long)m->vp[1], (long)m->vp[2], (long)m->vp[3]);
     else
         dirty_full(rt);
+}
+
+/* With the file /tmp/malum-prof: where the drawing thread is, asked each millisecond of its processor time. The file
+ * /tmp/malum-prof.bin gets the code's place in memory, then the address and its caller for each sample; tools/pi/prof.py
+ * counts them by function. */
+static struct { uint64_t pc, lr; } *prof_at;
+static volatile unsigned prof_n;
+#define PROF_MAX 60000
+static void prof_tick(int sig, siginfo_t *si, void *uc) {
+    (void)sig, (void)si;
+    const mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
+    if (prof_n < PROF_MAX) prof_at[prof_n].pc = m->pc, prof_at[prof_n].lr = m->regs[30], prof_n++;
+}
+extern char __executable_start;
+static void prof_poll(void) {
+    static timer_t timer;
+    static int on;
+    const int want = access("/tmp/malum-prof", F_OK) == 0;
+    if (want == on) return;
+    struct itimerspec every = {{0, want ? 1000000 : 0}, {0, want ? 1000000 : 0}};
+    if (want) {
+        if (!prof_at && !(prof_at = malloc(PROF_MAX * sizeof *prof_at))) return;
+        struct sigaction sa = {.sa_sigaction = prof_tick, .sa_flags = SA_SIGINFO | SA_RESTART};
+        sigaction(SIGRTMIN + 3, &sa, NULL);
+        struct sigevent ev = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGRTMIN + 3};
+        ev._sigev_un._tid = (int)syscall(SYS_gettid);
+        prof_n = 0;
+        if (timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &timer)) return;
+        timer_settime(timer, 0, &every, NULL);
+    } else {
+        timer_delete(timer);
+        FILE *f = fopen("/tmp/malum-prof.bin", "wb");
+        const uint64_t base = (uint64_t)(uintptr_t)&__executable_start;
+        if (f) {
+            fwrite(&base, sizeof base, 1, f);
+            fwrite(prof_at, sizeof *prof_at, prof_n, f);
+            fclose(f);
+        }
+        printf("prof: %u samples\n", prof_n);
+    }
+    on = want;
 }
 
 /* With the file /tmp/malum-passes: which targets a frame goes through, one after the other, printed for frames of 20 and more */
@@ -1341,8 +1394,12 @@ static void pass_print(void) {
     }
     npass_log = 0;
     pass_on = access("/tmp/malum-passes", F_OK) == 0;
+    prof_poll();
     if (draws_on) printf("D ---- %llu\n", (unsigned long long)frame_no);
     draws_on = access("/tmp/malum-draws", F_OK) == 0;
+    FILE *pw = fopen("/tmp/malum-pixel", "r");
+    if (!pw || fscanf(pw, "%d %d", &watch_x, &watch_y) != 2) watch_x = -1;
+    if (pw) fclose(pw);
 }
 
 /* With the file /tmp/malum-draws: every draw, its target and the textures it reads */

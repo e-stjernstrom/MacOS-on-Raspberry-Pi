@@ -40,10 +40,17 @@ export PATH="/usr/local/go/bin:$PATH"
 
 echo "=== [4/6] Getting ikernel with the Raspberry Pi 5 changes, and building ikernel + fwprep ==="
 # The branch pi5-v3d is tiann/iDroid with the Pi 5 work merged in; both programs must come from the same source.
-# It lies beside the repository this script came from: same owner, name iDroid. IDROID_REPO names another place.
-HERE_FROM="$(git -c safe.directory='*' -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
-IDROID_REPO="${IDROID_REPO:-${HERE_FROM%/*}/iDroid.git}"
-[ -d "$IDROID_SRC/.git" ] || git clone --depth 1 --branch "${IDROID_BRANCH:-pi5-v3d}" "$IDROID_REPO" "$IDROID_SRC"
+# It is looked for beside the repository this script came from (same owner, name iDroid), then in the fork it was made in.
+# IDROID_REPO and IDROID_BRANCH name another place.
+IDROID_BRANCH="${IDROID_BRANCH:-pi5-v3d}"
+if [ -z "${IDROID_REPO:-}" ]; then
+  HERE_FROM="$(git -c safe.directory='*' -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
+  IDROID_REPO="https://github.com/e-stjernstrom/iDroid.git"
+  if GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code --heads "${HERE_FROM%/*}/iDroid.git" "$IDROID_BRANCH" >/dev/null 2>&1; then
+    IDROID_REPO="${HERE_FROM%/*}/iDroid.git"
+  fi
+fi
+[ -d "$IDROID_SRC/.git" ] || git clone --depth 1 --branch "$IDROID_BRANCH" "$IDROID_REPO" "$IDROID_SRC"
 
 cmake -S "$IDROID_SRC" -B "$IDROID_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C "$IDROID_BUILD" ikernel

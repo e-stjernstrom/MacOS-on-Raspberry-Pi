@@ -23,7 +23,7 @@ the Pi's own processor. Two graphics routes bring the picture to the Pi's VideoC
 
 ## What works
 
-State of 24 December 2026, on a Pi 5 with 4 GB and a 2560x1440 screen.
+State of 24 December 2026, on a Pi 5 with 4 GB and a 2560x1440 screen. Pictures and raw numbers: [MEASUREMENTS.md](idroid-pi5/MEASUREMENTS.md).
 
 | Part | State |
 | --- | --- |
@@ -51,7 +51,7 @@ You need:
 sudo ./idroid-pi5/install-on-pi5.sh
 ```
 
-It installs the packages, fetches the branch `pi5-v3d` of the iDroid fork that lies beside this repository, builds `ikernel`, `fwprep` and
+It installs the packages, fetches the branch `pi5-v3d` of the [iDroid fork](https://github.com/e-stjernstrom/iDroid/tree/pi5-v3d), builds `ikernel`, `fwprep` and
 `hdmi-panel`, and installs the services. `IDROID_REPO` names another source.
 
 **2. macOS's files.** On the Pi, or on a faster computer and then copied to `/opt/idroid/root`:
@@ -150,6 +150,7 @@ A 4K HEVC movie plays at full speed with about 40 % of one processor core; befor
 | `idroid-pi5/webkit-plain.py`, `mac-admin.py`, `learn-shaders.py` | Changes to WebKit's code, the first administrator, new shaders of QuartzCore |
 | `idroid-pi5/idroid-helper`, `install-helper.sh` | For development: installs and restarts without a password, ends by itself after three days |
 | `idroid-pi5/patches/`, `v3d/ikernel-v3d-*.patch` | Older patches against iDroid 0.6 and 0.9, now part of the branch `pi5-v3d` |
+| `idroid-pi5/MEASUREMENTS.md` | What was measured, how, and what was not |
 | `extras/hailo-8l/` | A local OpenAI-style service for the Hailo-8L |
 | `video/` | Project files of the presentation film |
 | `agent-log.md` | The original author's log |

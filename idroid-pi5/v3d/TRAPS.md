@@ -151,7 +151,7 @@ itself: another Arm computer may have these instructions without listing them in
 - About 200 processes take some 30 MB each. Siri's word index alone runs once per program, about 400 MB.
 - macOS's pages compress about 5:1. With 6 GB of compressed swap the card stays out of it.
 - `ikernel` keeps shared memory in files in `/opt/idroid/.ikernel-shm`. Mount a tmpfs there.
-- **Safari stayed on "loading" and pages reloaded.** `ikernel` cleaned the instruction cache over the whole second view of JavaScriptCore's 512 MB code region, and that touches every page: 550 MB for each web page process, now 130 to 270 MB. Fixed in the iDroid fork (`30170ad`). Cache maintenance over a range touches the whole range.
+- **Safari stayed on "loading" and pages reloaded.** `ikernel` cleaned the instruction cache over the whole second view of JavaScriptCore's 512 MB code region, and that touches every page: up to 606 MB resident in a web page process, now at most 269 MB ([MEASUREMENTS.md](../MEASUREMENTS.md)). Fixed in the iDroid fork (`30170ad`). Cache maintenance over a range touches the whole range.
 - **The desktop picture turns grey** below 12 % of free memory: the program that draws it is ended. macOS's own memory notices are sent first.
 
 ## Network, sound, accounts

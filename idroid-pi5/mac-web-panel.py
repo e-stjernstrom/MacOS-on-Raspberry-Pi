@@ -94,12 +94,12 @@ function post(path, body) {
 }
 
 // --- Zero-lag frame loop (~20-25 FPS) ---
-// 清晰: the whole 2K picture. 流畅: half its width and height, made by the GPU, several times as often.
+// Sharp: the whole 2K picture. Smooth: half its width and height, made by the GPU, several times as often.
 let quick = localStorage.getItem('quick') === '1', shownFrame = '';
 function setMode(q) {
   quick = q; shownFrame = '';
   localStorage.setItem('quick', q ? '1' : '0');
-  document.getElementById('mode').textContent = q ? '画面：流畅（720p）' : '画面：清晰（2K）';
+  document.getElementById('mode').textContent = q ? 'Picture: Smooth (720p)' : 'Picture: Sharp (2K)';
 }
 setMode(quick);
 let frameBusy = false;

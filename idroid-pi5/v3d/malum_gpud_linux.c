@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -28,6 +31,7 @@
 #include <time.h>
 #include <ucontext.h>
 
+#include <linux/dma-buf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "air_metal.h"
@@ -717,8 +721,13 @@ static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     }
 }
 
+static int draws_on;
 static void on_tex(const struct mg_tex *m, const uint8_t *bytes) {
     char why[600] = "";
+    if (draws_on && m->w >= 300 && m->h >= 300) {
+        const uint8_t *a = bytes + (size_t)(m->h / 3) * m->pitch + (size_t)(m->w / 3) * 4, *b = bytes + (size_t)(m->h * 3 / 4) * m->pitch + (size_t)(m->w * 3 / 4) * 4;
+        printf("X %.0f %u %ux%u f%u third %02x%02x%02x%02x late %02x%02x%02x%02x\n", now_ms(), (unsigned)m->id, m->w, m->h, m->fmt, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+    }
     unsigned fmt = m->fmt, pitch = m->pitch;
     unsigned char *baked = NULL;
     const uint8_t *src = bytes;
@@ -1332,6 +1341,21 @@ static void pass_print(void) {
     }
     npass_log = 0;
     pass_on = access("/tmp/malum-passes", F_OK) == 0;
+    if (draws_on) printf("D ---- %llu\n", (unsigned long long)frame_no);
+    draws_on = access("/tmp/malum-draws", F_OK) == 0;
+}
+
+/* With the file /tmp/malum-draws: every draw, its target and the textures it reads */
+static void draw_print(const struct mg_draw *m, const struct tex *rt) {
+    printf("D %s -> %u %ux%u f%u box %u,%u %ux%u;", strrchr(m->label, '.') ? strrchr(m->label, '.') + 1 : m->label, (unsigned)m->rt_id, rt->w,
+           rt->h, rt->fmt, m->sc[0], m->sc[1], m->sc[2], m->sc[3]);
+    for (unsigned i = 0; i < 32; i++) {
+        if (!m->ft_kind[i]) continue;
+        const struct tex *t = tex_find(m->ft_id[i]);
+        if (t) printf(" t%u=%u(%ux%u f%u)", i, (unsigned)t->id, t->w, t->h, t->fmt);
+        else printf(" t%u=%u(missing)", i, (unsigned)m->ft_id[i]);
+    }
+    printf("\n");
 }
 
 static void on_draw(const struct mg_draw *m, const uint8_t *data) {
@@ -1356,6 +1380,7 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
         note(m->label, why);
         return;
     }
+    if (draws_on) draw_print(m, rt);
     if (pass_on) pass_add(rt, m->label, m->has_sc ? m->sc[0] : 0, m->has_sc ? m->sc[1] : 0, m->has_sc ? m->sc[2] : rt->w, m->has_sc ? m->sc[3] : rt->h);
     pipe_enter();
     draw_ready(m, data, rt, rc);
@@ -1620,9 +1645,38 @@ static int out_fd[MG_GPU_BUFS], out_bad, scan_bad;
 static unsigned out_stride;
 static uint64_t out_mod;
 
+/* The web panel's full picture. Reading it back through the GPU stopped the drawing for 130 ms, so the screen skipped
+ * frames for as long as somebody had the panel open. The screen buffers are plain rows (out_mod 0): a thread of its own
+ * reads them where they are, and the drawing never waits. A frame drawn meanwhile can show in part of the picture;
+ * the next one puts that right. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int busy, started;
+    unsigned which, seq;
+    const uint8_t *map[MG_GPU_BUFS];
+} bg = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+static unsigned pix_seq; /* the out_seq the pixels in the file are of */
+
+static void bg_wait(void) {
+    pthread_mutex_lock(&bg.lock);
+    while (bg.busy) pthread_cond_wait(&bg.cond, &bg.lock);
+    pthread_mutex_unlock(&bg.lock);
+}
+static int bg_can(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("MALUM_SYNC") != NULL;
+    return !off && out_n == MG_GPU_BUFS && !out_mod && bg.map[0] && bg.started >= 0;
+}
+
 static void out_drop(void) {
     settle();
     finish();
+    bg_wait();
+    for (unsigned i = 0; i < MG_GPU_BUFS; i++) {
+        if (bg.map[i]) munmap((void *)bg.map[i], (size_t)out_stride * out_tex[i].h);
+        bg.map[i] = NULL;
+    }
     for (unsigned i = 0; i < out_n; i++) {
         rwa_texture_destroy(out_tex[i].t);
         free(out_tex[i].mk);
@@ -1709,6 +1763,15 @@ static int out_make(const struct tex *e) {
         out_bad = 1;
         return 0;
     }
+    for (unsigned i = 0; i < MG_GPU_BUFS && !out_mod; i++) {
+        void *m = mmap(NULL, (size_t)out_stride * h, PROT_READ, MAP_SHARED, out_fd[i], 0);
+        if (m == MAP_FAILED) {
+            printf("screen buffers are not readable here (%s): the web panel's full picture goes through the GPU\n", strerror(errno));
+            while (i--) munmap((void *)bg.map[i], (size_t)out_stride * h), bg.map[i] = NULL;
+            break;
+        }
+        bg.map[i] = m;
+    }
     out_gen++;
     printf("shared screen buffers: %ux%u, stride %u, modifier %#llx\n", w, h, out_stride, (unsigned long long)out_mod);
     return 1;
@@ -1748,6 +1811,25 @@ static int out_copy(struct tex *e) {
     return 1;
 }
 
+/* While /tmp/malum-flicker is there: 48 x 27 points of every frame go to /tmp/flicker.bin, after the time in ms and the
+ * frame's size (two uint32), to find a frame that is white, black or an older picture. tools/pi/flicker.py reads it. */
+static void flicker_note(const struct tex *e, unsigned which) {
+    static FILE *f;
+    if (access("/tmp/malum-flicker", F_OK) || !bg_can()) {
+        if (f) fclose(f), f = NULL;
+        return;
+    }
+    if (!f && !(f = fopen("/tmp/flicker.bin", "wb"))) return;
+    struct {
+        double ms;
+        uint32_t w, h, p[27 * 48];
+    } r = {now_ms(), e->w, e->h, {0}};
+    for (unsigned y = 0; y < 27; y++)
+        for (unsigned x = 0; x < 48; x++)
+            memcpy(&r.p[y * 48 + x], bg.map[which] + (size_t)((2 * y + 1) * e->h / 54) * out_stride + (2 * x + 1) * e->w / 96 * 4, 4);
+    fwrite(&r, sizeof r, 1, f);
+}
+
 static void out_show(const struct tex *e, unsigned which, int ok) {
     struct mg_shown *s = shown();
     if (!ok) {
@@ -1764,14 +1846,79 @@ static void out_show(const struct tex *e, unsigned which, int ok) {
     s->live = 1;
     s->magic = MG_SHOWN_MAGIC;
     __atomic_store_n(&s->gpu_now, which, __ATOMIC_SEQ_CST);
+    flicker_note(e, which);
     __atomic_store_n(&s->gpu_seq, ++out_seq, __ATOMIC_RELEASE);
 }
 
 /* The picture's pixels into MG_FB, raw texels in the target's own format. Only what differs from what is there is
  * written, in 64-pixel steps; c gets that rectangle (x0, y0, x1, y1). 0, or the reply's status. */
+static void *bg_worker(void *unused) {
+    (void)unused;
+    static uint8_t row[MG_FB_STRIDE];
+    static unsigned lw, lh;
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10); /* macOS comes first */
+    pthread_mutex_lock(&bg.lock);
+    for (;;) {
+        while (!bg.busy) pthread_cond_wait(&bg.cond, &bg.lock);
+        const unsigned which = bg.which, seq = bg.seq;
+        pthread_mutex_unlock(&bg.lock);
+        const struct tex *e = &out_tex[which];
+        const size_t n = (size_t)e->w * 4, step = 256;
+        const int same = lw == e->w && lh == e->h;
+        struct dma_buf_sync sy = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        ioctl(out_fd[which], DMA_BUF_IOCTL_SYNC, &sy);
+        size_t x0 = n, x1 = 0;
+        unsigned y0 = 0, y1 = 0;
+        for (unsigned y = 0; y < e->h && y < MG_FB_ROWS && n <= MG_FB_STRIDE; y++) {
+            uint8_t *to = fb_map + (size_t)y * MG_FB_STRIDE;
+            memcpy(row, bg.map[which] + (size_t)y * out_stride, n); /* once: this memory is slow to read */
+            size_t a = 0, b = n;
+            if (same) {
+                while (a < n && !memcmp(to + a, row + a, n - a < step ? n - a : step)) a += step;
+                if (a >= n) continue;
+                while (b > a + step && !memcmp(to + (b - 1) / step * step, row + (b - 1) / step * step, b - (b - 1) / step * step))
+                    b = (b - 1) / step * step;
+            }
+            memcpy(to + a, row + a, b - a);
+            if (!y1) y0 = y;
+            y1 = y + 1;
+            if (a < x0) x0 = a;
+            if (b > x1) x1 = b;
+        }
+        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ioctl(out_fd[which], DMA_BUF_IOCTL_SYNC, &sy);
+        lw = e->w, lh = e->h;
+        if (y1) show(e, (unsigned)(x0 / 4), y0, (unsigned)((x1 - x0) / 4), y1 - y0);
+        else show(e, 0, 0, 0, 0);
+        pixels_at = now_ms();
+        pix_seq = seq;
+        __atomic_store_n(&shown()->behind, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&bg.lock);
+        bg.busy = 0;
+        pthread_cond_broadcast(&bg.cond);
+    }
+    return NULL;
+}
+/* asks for the pixels of screen buffer `which`, which the GPU has finished; not while the last ones are still written */
+static void bg_ask(unsigned which, unsigned seq) {
+    pthread_mutex_lock(&bg.lock);
+    if (!bg.started) {
+        pthread_t t;
+        bg.started = pthread_create(&t, NULL, bg_worker, NULL) ? -1 : 1;
+    }
+    if (bg.started > 0 && !bg.busy) {
+        bg.which = which;
+        bg.seq = seq;
+        bg.busy = 1;
+        pthread_cond_broadcast(&bg.cond);
+    }
+    pthread_mutex_unlock(&bg.lock);
+}
+
 static int pixels(struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h, int same, unsigned c[4], double *t2) {
     char why[300] = "";
     c[0] = c[1] = c[2] = c[3] = 0;
+    bg_wait();
     if ((size_t)(x + w) * e->bpp > MG_FB_STRIDE || y + h > MG_FB_ROWS) return 4;
     size_t need = (size_t)w * h * e->bpp;
     if (need > rb_cap) {
@@ -1808,6 +1955,7 @@ static int pixels(struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h,
     show(e, cx0, cy0, cx1 - cx0, cy1 - cy0);
     __atomic_store_n(&shown()->behind, 0, __ATOMIC_RELEASE);
     pixels_at = now_ms();
+    pix_seq = out_seq;
     c[0] = cx0, c[1] = cy0, c[2] = cx1, c[3] = cy1;
     return 0;
 }
@@ -1816,7 +1964,13 @@ static int pixels(struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h,
 static void pixels_idle(void) {
     unsigned c[4];
     double t;
-    if (!fb_map || !shown()->behind || !out_n || !pixels_due()) return;
+    if (!fb_map || !out_n || !pixels_due()) return;
+    if (bg_can()) {
+        settle();
+        if (pix_seq != out_seq) bg_ask(out_now, out_seq);
+        return;
+    }
+    if (!shown()->behind) return;
     settle();
     pixels(&out_tex[out_now], 0, 0, out_tex[out_now].w, out_tex[out_now].h, 0, c, &t);
 }
@@ -1887,7 +2041,11 @@ static void *fly_worker(void *unused) {
         pthread_mutex_unlock(&fly.lock);
         if (rwa_submit_wait(dev, fly.fence)) printf("a frame was not finished within two seconds\n");
         out_show(&fly.e, fly.out, 1);
-        __atomic_store_n(&shown()->behind, 1, __ATOMIC_RELEASE);
+        if (!bg_can()) __atomic_store_n(&shown()->behind, 1, __ATOMIC_RELEASE);
+        else if (now_ms() - pixels_at >= PIXELS_EVERY_MS) { /* younger ones count as current, or a reader never finds them so */
+            __atomic_store_n(&shown()->behind, 1, __ATOMIC_RELEASE);
+            if (pixels_wanted()) bg_ask(fly.out, out_seq);
+        }
         const double t = now_ms() - fly.t0;
         if (fly.on) {
             pipe_enter();
@@ -1943,7 +2101,7 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     e = tex_find(m->id);
     if (fresh) marks_shown(e);
     const int on_gpu = fresh && out_copy(e);
-    const int away = on_gpu && !pixels_due();
+    const int away = on_gpu && (bg_can() || !pixels_due());
     if (!away) finish();
     const double t1 = now_ms();
     e = tex_find(m->id);
@@ -2229,7 +2387,7 @@ static int serve(int rfd, int fd, int keeper) {
         struct mg_hdr h;
         /* Still: the copies others asked for, then once what the last frames left behind. A copy nobody asks for is looked
          * at four times a second only (it was twenty, for as long as the desktop did nothing). */
-        for (int waited = 0; !reset_pending && fb_map && (shown()->behind || small_wanted() || !rested);) {
+        for (int waited = 0; !reset_pending && fb_map && (shown()->behind || pix_seq != out_seq || small_wanted() || !rested);) {
             const int ms = small_wanted() ? 12 : pixels_due() ? 50 : 250;
             if (more_within(rfd, ms)) break;
             waited += ms;

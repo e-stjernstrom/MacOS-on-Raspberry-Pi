@@ -440,7 +440,7 @@
      int hok = malum_gpu_msg(MG_HELLO, &caps, sizeof caps, NULL, 0) == 0 && malum_gpu_reply(&rep) == 0 &&
                rep.status == 0;
      gGpuHelloDeadline = 0;
-@@ -4327,26 +4406,38 @@
+@@ -4327,26 +4406,41 @@
  
  static uint64_t malum_gpu_hash(const void *p, size_t n) {
      const uint64_t *w = (const uint64_t *)p;
@@ -487,12 +487,15 @@
 +    else if (t->_bytesLen > (1u << 20))
 +        seen = (uint64_t)gRavynPresentSeq | (2ull << 40);
 +    if (seen && t->_gpuTX == gGpuEpoch && t->_gpuSeen == seen) return 2;
++    /* a program hands its window over before the GPU has drawn it: a lock waits for that (the kernel gives up after a
++       quarter of a second). Without it the window's picture is read empty, kept by the compositor, and stays white. */
++    if (t->_iosurface && IOSurfaceLock(t->_iosurface, 1u, NULL) == 0) IOSurfaceUnlock(t->_iosurface, 1u, NULL);
 +    uint64_t tok = malum_gpu_hash(t->_contents, t->_bytesLen & ~7ull);
 +    t->_gpuSeen = seen;
      if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) return 2;
      struct mg_tex m;
      memset(&m, 0, sizeof m);
-@@ -4414,11 +4505,39 @@
+@@ -4414,11 +4508,39 @@
      return mx;
  }
  
@@ -533,7 +536,7 @@
      const char *label = [e->_pso->_label UTF8String];
      if (!label) return 0;
      malum_gpu_lock();
-@@ -4426,10 +4545,16 @@
+@@ -4426,10 +4548,16 @@
          malum_gpu_unlock();
          return 0;
      }
@@ -550,7 +553,7 @@
      m.prim = (uint32_t)prim;
      m.start = (uint32_t)start;
      m.count = (uint32_t)count;
-@@ -4483,7 +4608,8 @@
+@@ -4483,7 +4611,8 @@
              vb[i].p = e->_vbytes[i];
              vb[i].n = (uint32_t)e->_vlen[i];
          } else if (e->_vbufs[i] && e->_vbufs[i]->_contents && e->_vbufs[i]->_length > e->_voffs[i]) {
@@ -560,7 +563,7 @@
              uint32_t stride = e->_pso->_vstride[i], step = e->_pso->_vstep[i];
              if (stride) {
                  size_t verts = step == 2 ? (size_t)(inst ? inst : 1)
-@@ -4502,7 +4628,8 @@
+@@ -4502,7 +4631,8 @@
          } else if (e->_fbufs[i] && e->_fbufs[i]->_contents && e->_fbufs[i]->_length > e->_foffs[i]) {
              size_t rem = e->_fbufs[i]->_length - e->_foffs[i];
              fb[i].p = (const uint8_t *)e->_fbufs[i]->_contents + e->_foffs[i];
@@ -570,7 +573,7 @@
          }
          m.vb_len[i] = vb[i].n;
          m.fb_len[i] = fb[i].n;
-@@ -4551,7 +4678,7 @@
+@@ -4551,7 +4681,7 @@
          memcpy(w, ibp, m.ib_len);
          w += m.ib_len;
      }
@@ -579,7 +582,7 @@
      ++gGpuStat[1];
      malum_gpu_unlock();
      return rc == 0;
-@@ -4573,7 +4700,7 @@
+@@ -4573,7 +4703,7 @@
      struct mg_reply r;
      if (gGpuFd >= 0 && malum_gpu_msg(MG_PRESENT, &p, sizeof p, NULL, 0) == 0 && malum_gpu_reply(&r) == 0 &&
          r.status == 0) {
@@ -588,7 +591,7 @@
          uint32_t x1 = r.x + r.w, y1 = r.y + r.h;
          if (x1 > tex->_width) x1 = (uint32_t)tex->_width;
          if (y1 > tex->_height) y1 = (uint32_t)tex->_height;
-@@ -4595,6 +4722,159 @@
+@@ -4595,6 +4725,180 @@
      malum_gpu_unlock();
      return ok;
  }
@@ -602,14 +605,35 @@
 +static uint32_t gPendEpoch, gPendSid;
 +static uint64_t gPendAt;
 +static volatile int gSwapMode;
++/* The surfaces the display has swapped to, the last ones. The compositor also draws groups of windows into surfaces as large as
++ * the screen: one of those, shown, is a black frame with a few windows in it. */
++static uint32_t gScanSids[8], gScanNext, gNotShown;
 +
++static int malum_is_scanout(uint32_t sid) { /* gPendLock held */
++    for (unsigned i = 0; i < 8; i++) if (gScanSids[i] == sid) return 1;
++    return gScanSids[0] == 0; /* none known yet */
++}
++
++/* sid: the surface of the display's swap; 0 without one, then only a surface the display uses is shown. */
 +static void malum_pend_show(uint32_t sid, uint64_t older_than_ns) {
 +    os_unfair_lock_lock(&gPendLock);
-+    RavynV3DMTLTexture *t = gPendTex;
++    if (sid && (gScanSids[0] == 0 || !malum_is_scanout(sid))) gScanSids[gScanNext++ % 8] = sid;
++    RavynV3DMTLTexture *t = gPendTex, *drop = nil;
 +    const uint32_t ep = gPendEpoch;
 +    if (t && ((sid && sid != gPendSid) || (older_than_ns && malum_gpu_now() - gPendAt < older_than_ns))) t = nil;
 +    if (t) gPendTex = nil;
++    if (t && !sid && !malum_is_scanout(gPendSid)) drop = t, t = nil;
++    const uint32_t dsid = gPendSid, n = drop ? ++gNotShown : 0;
 +    os_unfair_lock_unlock(&gPendLock);
++    if (drop) {
++        if (n <= 4 || n % 100 == 0) {
++            char b[128];
++            snprintf(b, sizeof b, "surface %u is as large as the screen but not on it: not shown (%u so far)", dsid, n);
++            ravyn_public_log(b);
++        }
++        [drop release];
++        return;
++    }
 +    if (!t) return;
 +    malum_gpu_present(t, ep);
 +    [t release];
@@ -641,7 +665,7 @@
 +        if (gSwapMode != 1) ravyn_public_log("frames are shown at the display's swap");
 +        gSwapMode = 1;
 +        if (out[0] != seen) malum_pend_show((uint32_t)out[1], 0);
-+        else malum_pend_show(0, 200000000ull); /* work without a swap */
++        else malum_pend_show(0, 1000000000ull); /* work without a swap; sooner, a slow frame would be shown half drawn */
 +        seen = out[0];
 +    }
 +    ravyn_public_log("no swap calls: frames are shown at each commit");
@@ -748,7 +772,7 @@
  /* ---- end GPU daemon client ---- */
  
  - (void)drawPrimitives:(NSUInteger)primType vertexStart:(NSUInteger)vstart vertexCount:(NSUInteger)vcount {
-@@ -4929,7 +5209,9 @@
+@@ -4929,7 +5233,9 @@
  - (void)setFragmentTextures:(const id *)t withRange:(NSRange)r {
      for (NSUInteger i = 0; i < r.length; ++i) [self setFragmentTexture:(t ? t[i] : nil) atIndex:r.location + i];
  }
@@ -759,7 +783,7 @@
  - (void)setVertexTexture:(id)t atIndex:(NSUInteger)idx {
      if (idx < 16) ravyn_assign_retained((id *)&_vertTex[idx], t, "RavynV3DMTLTexture");
  }
-@@ -4976,16 +5258,31 @@
+@@ -4976,16 +5282,31 @@
      }
      if (_colorTex && _cb && _colorTex->_boHandle) {
          uint64_t sh = _colorTex->_boHandle;
@@ -792,7 +816,7 @@
      if (_label) [_label release];
      if (_presentTex) { [_presentTex release]; _presentTex = nil; }
      if (_userDict) { [_userDict release]; _userDict = nil; }
-@@ -5035,7 +5332,7 @@
+@@ -5035,7 +5356,7 @@
                  if (gRavynIsWS)
                      e->_gpuEpoch = malum_gpu_pass(tex, la_, cc_.red, cc_.green, cc_.blue, cc_.alpha);
              }
@@ -801,7 +825,7 @@
                  (ravyn_bpp(tex->_pixelFormat) == 4 || ravyn_bpp(tex->_pixelFormat) == 8)) {
                  if (_presentTex) [_presentTex release];
                  _presentTex = [tex retain];
-@@ -5107,13 +5404,13 @@
+@@ -5107,13 +5428,13 @@
      RAVYN_TRACE("cb addSched blk=%p st=%lu", block, (unsigned long)_status);
      if (!block) return;
      if (_status >= 3) { ravyn_invoke_block1((id)block, self); return; }
@@ -817,7 +841,7 @@
  }
  - (void)addCommittedHandler:(void (^)(id))block { [self addCompletedHandler:block]; }
  - (void)encodeSignalEvent:(id)ev value:(uint64_t)val {
-@@ -5129,15 +5426,16 @@
+@@ -5129,15 +5450,16 @@
  - (void)commitAndWaitUntilSubmitted { [self commit]; }
  - (void)commit {
      [self retain];
@@ -842,7 +866,7 @@
      if (logIdx) {
          char tmp[128];
          snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, nSched, nDone);
-@@ -5149,7 +5447,8 @@
+@@ -5149,7 +5471,8 @@
          NSUInteger pNz = ravyn_sample_nz(_presentTex);
          ++gRavynPresentSeq;
          int tfuPresented = 0;
@@ -852,7 +876,7 @@
          if (!gpuPresented && gDev.fbGpuVa && _presentTex->_pixelFormat == 80u &&
              _presentTex->_width == gDev.fbW && _presentTex->_height == gDev.fbH &&
              (_presentTex->_pitch & 3u) == 0 && (gDev.fbPitch & 3u) == 0) {
-@@ -5157,7 +5456,7 @@
+@@ -5157,7 +5480,7 @@
              if (srcVa) {
                  if (_presentTex->_boHandle) {
                      uint64_t sh = _presentTex->_boHandle;
@@ -861,7 +885,7 @@
                  }
                  struct V3dTfuJobReq tfu;
                  memset(&tfu, 0, sizeof(tfu));
-@@ -5182,7 +5481,7 @@
+@@ -5182,7 +5505,7 @@
                                     (const uint8_t *)_presentTex->_alphaContents, _presentTex->_alphaPitch, _presentTex->_alphaLen,
                                     _presentTex->_width, _presentTex->_height, _presentTex->_pixelFormat, NO);
          }
@@ -870,7 +894,7 @@
              (gRavynPresentSeq <= 30 || (gRavynPresentSeq % 5) == 0)) {
              int dfd = open("/private/tmp/ravyn_ws_desk.log", 0x0601, 0644);
              if (dfd >= 0) {
-@@ -5190,7 +5489,7 @@
+@@ -5190,7 +5513,7 @@
                  close(dfd);
              }
          }
@@ -879,7 +903,7 @@
                             (gRavynDesktopActive && (gRavynPresentSeq % 3) == 0))) {
              /* Capture exact 16:9 1280x720 bilinear-filtered screenshot from native 1920x1080 _presentTex */
              uint32_t outW = (_presentTex->_width >= 1280) ? 1280u : (uint32_t)_presentTex->_width;
-@@ -5222,6 +5521,8 @@
+@@ -5222,6 +5545,8 @@
              [localDone[i] release];
          }
      }
@@ -888,7 +912,7 @@
      if (logIdx) {
          char tmp[96];
          snprintf(tmp, sizeof(tmp), "commit #%d OK", logIdx);
-@@ -5306,6 +5607,12 @@
+@@ -5306,6 +5631,12 @@
      if (!gDev.conn) {
          if (IOServiceOpen(port, mach_task_self(), 0, &gDev.conn) != KERN_SUCCESS) { [self release]; return nil; }
      }
@@ -901,7 +925,7 @@
      IORegistryEntryGetRegistryEntryID(port, &gDev.registryID);
      struct RavynV3dInfoOut info;
      size_t sz = sizeof(info);
-@@ -5443,10 +5750,9 @@
+@@ -5443,10 +5774,9 @@
      RavynV3DMTLTexture *tex = [[RavynV3DMTLTexture alloc] init];
      tex->_device = self; tex->_conn = gDev.conn;
      tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf; tex->_bytesLen = bytes;
@@ -915,7 +939,33 @@
      if (wantHwBo && gDev.conn) {
          uint64_t in1 = bytes, out3[3] = {0, 0, 0}; uint32_t oc = 3;
          if (IOConnectCallScalarMethod(gDev.conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
-@@ -5664,9 +5970,18 @@
+@@ -5466,9 +5796,25 @@
+     ravyn_tex_register(tex);
+     return tex;
+ }
++/* The first surfaces with several planes (video) and those of unusual formats, in a file of their own. */
++static void malum_video_note(void *io, id desc, NSUInteger plane) {
++    static int fd = -1, lines;
++    const NSUInteger pf = desc ? [desc pixelFormat] : 0;
++    if (!gRavynIsWS || lines >= 200 || ((pf == 80 || pf == 81 || pf == 115 || pf == 1 || pf == 10) && IOSurfaceGetPlaneCount(io) < 2)) return;
++    if (fd < 0) fd = open("/private/tmp/malum-video.log", 0x0601, 0644);
++    if (fd < 0) return;
++    lines++;
++    char b[200];
++    const int n = snprintf(b, sizeof b, "surface %u %lux%lu, %lu planes, plane %lu, as format %lu, %lux%lu\n", IOSurfaceGetID(io), (unsigned long)IOSurfaceGetWidth(io), (unsigned long)IOSurfaceGetHeight(io),
++                           (unsigned long)IOSurfaceGetPlaneCount(io), (unsigned long)plane, (unsigned long)pf,
++                           (unsigned long)[desc width], (unsigned long)[desc height]);
++    write(fd, b, n < (int)sizeof b ? n : (int)sizeof b);
++}
++
+ - (id)newTextureWithDescriptor:(id)desc iosurface:(void *)iosurface plane:(NSUInteger)plane {
+     (void)plane;
+     if (!iosurface) return [self newTextureWithDescriptor:desc];
++    malum_video_note(iosurface, desc, plane);
+     uint32_t sid = IOSurfaceGetID(iosurface);
+     /* Direct zero-copy userspace IOSurface mapping (plus lazy V3D MMU import via Selector 8
+      * in ravyn_tex_ensure_gpu_va) so both CPU and VideoCore VII share physical RAM zero-copy! */
+@@ -5664,9 +6010,18 @@
      return dss;
  }
  - (id)newSamplerStateWithDescriptor:(id)desc {

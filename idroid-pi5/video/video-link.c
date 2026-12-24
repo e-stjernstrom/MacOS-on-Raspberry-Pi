@@ -276,6 +276,7 @@ static size_t reorder(const uint8_t *nal, size_t n, uint8_t *to, size_t room, un
 
 struct session {
     int fd;
+    const char *step;  // of the start, for the log
     bool aerial, surfaces;
     unsigned w, h, ow, oh, depth, bpp;  // ow, oh, bpp: what macOS gets
     AVCodecContext *av;
@@ -430,17 +431,20 @@ static bool collect(struct session *s, uint32_t tag, bool *got) {
 
 static bool configure(struct session *s) {
     uint32_t magic, pw = 0, ph = 0;
+    s->step = "first word";
     if (!in32(s->fd, &magic)) return false;
     if (magic == 0x49484130) {  // IHA0: the moving wallpaper asks first
         const uint8_t yes = 1;
         if (!all_out(s->fd, &yes, 1) || !in32(s->fd, &magic)) return false;
     }
     s->surfaces = magic >> 31;
+    s->step = "size";
     magic &= 0x7fffffff;
     s->aerial = magic == 0x49485632;
     if (magic != 0x49485631 && !s->aerial) return false;
     if (!in32(s->fd, &s->w) || !in32(s->fd, &s->h) || !s->w || !s->h || (s->w | s->h) & 1 || s->w > 4096 || s->h > 4096) return false;
     if (s->aerial && (!in32(s->fd, &pw) || !in32(s->fd, &ph))) return false;
+    s->step = "headers";
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
     if (!codec || !(s->av = avcodec_alloc_context3(codec))) return false;
     uint8_t *head = av_mallocz(3 * 65536 + 64);
@@ -458,6 +462,7 @@ static bool configure(struct session *s) {
             at += m;
         } else memcpy(head + at, nal, n), at += n;
     }
+    s->step = "decoder";
     s->av->extradata_size = (int)at;
     s->av->width = s->av->coded_width = (int)s->w;
     s->av->height = s->av->coded_height = (int)s->h;
@@ -512,7 +517,10 @@ static void *serve(void *arg) {
     static int running;
     setpriority(PRIO_PROCESS, 0, -4);
     const uint8_t can = GREETING | (__atomic_add_fetch(&running, 1, __ATOMIC_SEQ_CST) <= MAX_SESSIONS ? CAN_HEVC | CAN_AERIAL | CAN_SURFACES : 0);
-    if (all_out(s.fd, &can, 1) && can != GREETING && configure(&s)) {
+    s.step = "greeting";
+    const bool ready = all_out(s.fd, &can, 1) && can != GREETING && configure(&s);
+    if (!ready) say("a session did not start (%s): macOS decodes this one itself", can == GREETING ? "too many" : s.step);
+    if (ready) {
         const uint64_t began = us();
         uint32_t n, tag, sent = 0;
         bool ok = true;
@@ -563,7 +571,11 @@ int main(int argc, char **argv) {
         if (fd < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; perror("accept"); return 1; }
         struct ucred peer;
         socklen_t n = sizeof peer;
-        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) || peer.uid != getuid()) { close(fd); continue; }
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) || peer.uid != getuid()) {
+            say("a connection from another user was closed");
+            close(fd);
+            continue;
+        }
         // a player may pause for long, so reading has no limit; a reader that is gone must not hold a thread
         struct timeval w = {5, 0};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &w, sizeof w);

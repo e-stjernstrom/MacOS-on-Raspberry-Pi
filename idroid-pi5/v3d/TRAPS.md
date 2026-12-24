@@ -1,182 +1,169 @@
-# Traps of the desktop on the Pi's own GPU (`GPU_MODE=v3d`)
+# Traps of macOS on the Raspberry Pi 5
 
-Found on a Raspberry Pi 5 with 4 GB, macOS 27.2.1 (`26B131`), a 2560×1440 screen, 22–24 December 2026.
-Each entry says what you see, why it happens and what helps. "Checked" says how far the fix was tested.
+Faults met on a Pi 5 with 4 GB, macOS 27.2.1 (`26B131`) and a 2560x1440 screen, with `GPU_MODE=v3d`. Each entry says what you
+see, why, and what helps. Unless a line says otherwise, the fix is in this repository or in the branch `pi5-v3d` of the iDroid fork.
 
-## Picture
+- [The desktop picture](#the-desktop-picture)
+- [HDMI](#hdmi)
+- [Speed of the desktop](#speed-of-the-desktop)
+- [Applications' own Metal](#applications-own-metal)
+- [Large shaders of effects](#large-shaders-of-effects)
+- [Video](#video)
+- [Instructions the Cortex-A76 does not have](#instructions-the-cortex-a76-does-not-have)
+- [Programs that hang or do not come back](#programs-that-hang-or-do-not-come-back)
+- [Start and login](#start-and-login)
+- [Memory](#memory)
+- [Network, sound, accounts](#network-sound-accounts)
+- [Working on it](#working-on-it)
 
-| What you see | Why | What helps | Checked |
-| --- | --- | --- | --- |
-| Black corners, title bars and whole windows after a few Finder windows | `malum_gpud` kept at most 1,024 textures (`texture table full` in its log). Two or three Finder windows need more | A table of 16,384 and a direct lookup by ID | Same recording replayed: 965 errors before, 0 after; on the Pi: 0 with five windows more |
-| For a frame or two a window fills the screen, often as stripes | The Metal plug-in took every IOSurface of 640×400 or more for the screen, so a window's snapshot was shown | Only a surface of the screen's own size counts (`ravyn_is_screen`) | Built and installed; not seen again so far |
-| The desktop gets slower the longer it runs, memory fills, then it swaps | A command buffer of the plug-in had room for 8 completion handlers and dropped the rest without a word. CoreAnimation gives its textures back in those handlers: 50–100 textures were made a frame, about 8–14 released. 3,032 textures, 761 MB after five windows | A list that grows (`ravyn_room`) | See the log entry of 24 December |
-| The clock jumps between two minutes, old frames come back | Only the changed rectangle of one buffer was copied, while several buffers take turns | Keep the changed area for every buffer | Replay and on the Pi |
-| Redraws are missing until the mouse moves | macOS waits for the display driver to report each frame as shown (IOMobileFramebuffer methods 72, 73, 74, message 53). `ikernel` never answered | Answer them in `kernel/iokit.cpp` | Nothing is left owed when the screen is still |
-| Red and blue swapped on HDMI when the frame goes straight from the GPU | The dmabuf is `XB24` (`0x34324258`), not `XR24` | Give that fourcc to EGL | Screenshot |
-| HDMI stays black though SDL reports success | SDL picks desktop `opengl` on KMS | `SDL_RENDER_DRIVER=opengles2` | On the Pi |
-| Single draws are missing now and then, different ones each frame | A shader declares an argument larger (128 KB) than what is bound. When the argument lay near the end of its 4 MB buffer the draw was refused (`buffer 7 is 16896 bytes after the offset … declares it as 131072`) | 256 KB of room behind every buffer (`POOL_TAIL`) | Seen on the Pi before; the recording has no such draw. No refusal since |
-| Draws into alpha-only textures are lost | V3D cannot render to A8 | Keep them as RGBA8 | On the Pi |
+## The desktop picture
 
-## Programs that wait for ever
+The desktop goes WindowServer, `RavynV3DMetal.bundle`, two named pipes, `malum_gpud`, V3D 7.1.
 
-`configure-macos-root.sh` made twelve programs unrunnable with `chmod 000`, but their jobs stayed in launchd's list.
-launchd then promises to start them and never can, so the caller waits for ever. Finder's icon thread waited for
-`com.apple.quicklook.ThumbnailsAgent`: no icons and an endless spinner, with nothing in the logs of Finder itself.
+| What you see | Why | What helps |
+| --- | --- | --- |
+| Black corners, title bars and whole windows after a few Finder windows | `malum_gpud` kept 1,024 textures at most (`texture table full`) | A table of 16,384 with a direct lookup |
+| A window fills the screen for a frame or two, often as stripes | The plug-in took every surface of 640x400 or more for the screen | Only the screen's own size counts (`ravyn_is_screen`) |
+| Slower and slower, memory fills, then it swaps | A command buffer kept 8 completion handlers and dropped the rest. CoreAnimation gives its textures back in them | A list that grows (`ravyn_room`) |
+| Memory of closed windows never comes back | The guest's mapping of a buffer outlived `FREE_BO`. V3D buffers are pinned and cannot be swapped | `v3d_bridge.cpp` releases the mapping too |
+| The clock jumps between two minutes, old frames come back | Several buffers take turns, and only the changed part of one was copied | Keep the changed area for each buffer |
+| Flicker, windows without contents, the Dock gone for a moment | CoreAnimation gives a frame in several command buffers, and each was shown | Show the frame at the display's `SwapEnd` (method 32 of the V3D client) |
+| The whole screen is black for one frame, now and then | CoreAnimation also draws groups of windows into surfaces as large as the screen, and the plug-in showed them | Only surfaces the display has swapped to are shown (`gScanSids`). To look for flicker: `touch /tmp/malum-flicker`, use the desktop, remove it, `flicker.py /tmp/flicker.bin` |
+| A window stays white (Terminal, one time in three) | The compositor read the window's picture before the GPU had drawn it, kept the empty one and never read it again | All programs share one copy of a surface now, and a CPU lock waits for the GPU's unfinished writes (`surface_copy` in iDroid's `gpu-host.cpp`) |
+| Nothing is redrawn until the mouse moves | WindowServer waits until each frame is reported as shown, also a queued one that a newer one replaces | `kernel/iokit.cpp` reports both kinds |
+| Streaks or black instead of a desktop | The plug-in lost `malum_gpud`: `F_SETNOSIGPIPE` on a named pipe answered EINVAL | `kernel/bsd.cpp` accepts it |
+| Single draws are missing, others each frame | A shader declares a larger argument than is bound, near the end of a buffer | 256 KB of room behind each buffer (`POOL_TAIL`) |
+| Draws into alpha-only textures are lost | V3D cannot render to A8 | Keep them as RGBA8 |
+| Specks at rounded corners and in shadows | QuartzCore tests halves for NaN by their bits. The translator widens halves to floats, and the test read the wrong bits | `w16_views` writes such changes out through `pack_half`. It leaves `mov`, `vec` and `bcsel` alone |
+| A draw is missing for good, also after a restart | A wrong line in the list of learnt shaders | `learn-shaders.py --lib` checks names. Look for `refusal:` in `malum_gpud.log` |
+| The Dock has no grey background and no dots | It was started while the login was still busy. The cause is not known | `start-macos.sh` starts the Dock once more when the processor is calm. `DOCK_AGAIN=0` leaves it |
 
-- **Never switch a service off with `chmod 000`.** Take its job out, so that asking fails at once.
-- The job is in **two** places: `System/Library/xpc/launchd.plist` and the folders `System/Library/LaunchAgents` and
-  `LaunchDaemons`. Removing it from one is not enough.
-- What launchd thinks is in `/opt/idroid/root/private/var/log/com.apple.xpc.launchd/launchd.log`. Search it for
-  `Missing executable` first when a program hangs.
-- After the change the menus, the Dock's plate and all icons come by themselves, about 75 s after a restart.
-- Finder's "Recents" needs the search index, which is off, and never ends loading. New windows open the home folder now.
-- A job in the user's session only starts by `RunAtLoad` or `KeepAlive` about a minute after login: until then launchd
-  starts nothing but what is asked for.
+## HDMI
 
-## Speed
+- **Black though SDL reports success.** SDL picks desktop OpenGL on KMS. Use `SDL_RENDER_DRIVER=opengles2`.
+- **Red and blue changed places.** When the display hardware reads the picture itself, its format is `XRGB8888`. Through EGL, V3D's
+  own tiled picture is `XB24` (`0x34324258`), because its last copy swaps them.
+- **Black after a restart of macOS, error -22.** The first frame for the display hardware has another pixel format than SDL's picture.
+  `hdmi-panel` puts SDL's picture back when macOS ends and ends itself if that fails; systemd starts it again.
+- The Pi 5's display hardware does not read V3D's tiled layout (UIF). The frame must lie in rows.
+- Turn the direct way off: `touch /opt/idroid/no-scanout`, or `HDMI_PANEL_GPU=1` for the viewer.
 
-- `resource_copy_region` of Mesa's V3D driver copies **with the CPU**. A 2560×1440 copy took 30–130 ms. `blit` runs on the GPU.
-- Reading the picture back costs about 15–30 ms a frame. Hand the dmabuf to the HDMI viewer and read only for the web page.
-- **`pipe_framebuffer_state.samples = 1` means 4x multisampling to V3D** (`v3d_get_job_for_fbo`: `samples >= 1`). The shader
-  library set it for every pass. With 0: GPU time per frame of a recording 47.2 → 30.5 ms.
-- **Every draw was a GPU job of its own**, and each loaded and stored the 2560×1440 target. Mesa's V3D driver treats a buffer
-  bound as SSBO as written, and flushes every job that uses it; all arguments of a frame lie in the same few buffers. Only
-  shaders whose NIR has `writes_memory` need that (`mesa-v3d-read-only-ssbo.patch`). 41 → 13 jobs a frame, 30.5 → 9.4 ms.
-  Eight frames compared pixel by pixel with the old build: no difference.
-- On the Pi, dragging a window went from about 4 to about 13 frames a second. What is left is mostly WindowServer's own
-  processor time, not the GPU.
-- Meson's `debugoptimized` keeps Mesa's assertions and its shader checker on. In a sample of drawing time over a third was
-  `nir_validate_shader`. Build with `-Db_ndebug=true`.
-- CoreAnimation's one big shader (25,417 instructions) is specialised for each use on first sight, 70–150 ms and more each.
-  That is most of the stutter when something appears for the first time.
-- Every start builds about 93 pipelines, around 40 s on three threads.
+## Speed of the desktop
 
-## Memory (4 GB)
+**First find who waits.** A cool processor with a high load means waiting. Then time each GPU job (`MALUM_JOBTIME=1`): sixty small passes
+looked like the problem and cost 0.02 ms each.
 
-- About 200 macOS processes take some 30 MB each, whether they do anything or not. Every service that is not needed counts.
-- `SetStoreUpdateService.xpc` (Siri's word index) runs once **per program**: 13 copies, about 400 MB. It has to stay, see below.
-- macOS's pages compress about 5:1. With 2 GB of zram, 1 GB went to the swap file on the SD card and everything waited for it.
-  With 4 GB more zram the card's swap stays empty.
-- `ikernel` keeps shared memory in files in `/opt/idroid/.ikernel-shm`. On the SD card they are written out all the time:
-  mount a tmpfs there before it starts.
-- **Grey desktop picture:** below 12 % available memory `ikernel` ends all extensions, and the picture is drawn by one
-  (`jetsam: … WallpaperImageExtension … shed` in `ikernel.log`).
-- Do not drop `com.apple.BTServer.cloudpairing`: `audiomxd` asks for it without a pause and takes 80 % of a core.
+GPU time per frame of one recording, pictures compared pixel by pixel:
 
-## Chess
+| Step | Before | After |
+| --- | --- | --- |
+| `samples = 1` means 4x multisampling to V3D. Use 0 | 47.2 ms | 30.5 ms |
+| Every buffer bound as SSBO counts as written, so each draw was a job of its own. Only shaders with `writes_memory` need that (`mesa-v3d-read-only-ssbo.patch`). 41 jobs became 13 | 30.5 ms | 9.4 ms |
+| CoreAnimation gives no scissor, so all tiles were loaded and stored. The daemon works out the touched 64-pixel squares (`mesa-v3d-partial-tiles.patch`). Whole recording | 7.8 s | 3.6 s |
 
-- Opens, draws its 3D board (on the CPU, through its OpenGL path, as far as we can tell) and plays (checked: e2–e4, answered e7–e5).
-- "Cannot Connect" over the board is Game Center's sign-in page. Without the job `com.apple.gamed` it does not appear.
+- `resource_copy_region` copies **with the CPU**, 30 to 130 ms for 2560x1440. `blit` runs on the GPU.
+- A copy of the whole screen by the TFU takes 6 ms. Only changed squares are copied. `MALUM_CHECK=1` compares every copy; `MALUM_CHECK=2` breaks
+  copies on purpose and must report errors.
+- Mesa's fast blit joins a job that is still open. If that job covers a part of the target only, the rest is not written. The patch extends it.
+- The viewer drew each frame a second time, 23 % of the GPU. Frames now lie in linear buffers of the display driver, one atomic commit per
+  refresh, with the pointer on its own plane. Four buffers are needed: shown, next, newest, being drawn.
+- The daemon waited for the GPU inside `present`. A thread waits now while the next frame is prepared. `MALUM_SYNC=1` brings the old order back.
+- Arguments were sent whole, 17 KB a draw. The daemon tells the plug-in once per pipeline how far each shader reads (`MG_NEEDS`).
+- The daemon was swapped out. It uses `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`.
+- Mesa's `debugoptimized` keeps its checks, a third of the drawing time. Build with `-Db_ndebug=true`.
+- **The start.** The daemon makes 244 pipelines, 45 s on three processors. 98 % was the translation from AIR to NIR, and each shader was
+  translated twice, the second time only to list its textures. The result is kept on disk now, in `$MESA_SHADER_CACHE_DIR/air-<hash of the
+  program>`. A replay with 122 pipelines: 13.8 s with an empty store, 2.5 s with a filled one, same pictures. `RWA_NO_KEEP=1` switches it off.
+- CoreAnimation's one large shader (25,417 instructions) is specialised at each new use, 40 to 150 ms.
+
+## Applications' own Metal
+
+An application goes through `reims-graphics.bundle`, `gpu-host`, `metal2vulkan` and the patched `v3dv`. `malum_gpud` knows only QuartzCore's shaders.
+
+- **A program that is not on the `app-metal` list has no Metal device.** Some do not check, and Weather reads a null pointer. Use `all`.
+- **16 lanes ask for 16 textures, 15 get the first one's.** The TMU takes an address from a register in lane 0 only. The patch moves it
+  there (`BALLOT`, `SHUFFLE`). `vktest/t.c` checks it.
+- **Never give imported memory to a CPU job of the V3D kernel driver** (indirect dispatch, copy of time stamps). It reads a null pointer.
+- **After a GPU reset nothing draws right.** Vulkan's device is lost for good. `gpu-host` ends (`RVG_EXIT_WHEN_LOST=1`) and is started again.
+  Background programs that drew with it end too. `loginwindow`, applications and the wallpaper stay. Tested by ending `gpu-host` only.
+- **Empty folder icons.** `iconservicesagent` draws them with Metal. macOS keeps empty ones too
+  (`/Library/Caches/com.apple.iconservices.store`): clear them when the way changes.
+- `Depth32Float_Stencil8` needs `D24_UNORM_S8_UINT`: the chip has no 32-bit depth with stencil.
+
+## Large shaders of effects
+
+- **Weather stopped the machine for minutes.** One particle shader of 52,000 instructions was compiled on two processors with 1.1 GB, while the
+  GPU was idle. `mesa-v3d-compiler-speed.patch`: identical compiles wait for the first one, copy propagation is no longer quadratic, and
+  variables are numbered again before the registers are given out.
+- A draw is left out while its pipeline compiles for more than 2.5 seconds, with a line in the log. A refused pipeline is not tried again.
+- `gpu-host` needs `HOME` or `MESA_SHADER_CACHE_DIR`. Without them Mesa switches its disk cache off without a message.
+
+## Video
+
+- The Pi 5 decodes only HEVC in hardware. `video-link` does it for `ikernel --hevc-decoder`, with the option `HEVC=0` to leave it to the CPU.
+- The decoder's pictures lie in columns of 128 bytes, brightness and colour in two pieces of memory. The height of a column stands in the
+  plane's `pitch`. In 10 bits a column holds 96 samples, three in each 32-bit word.
+
+## Instructions the Cortex-A76 does not have
+
+Scope: Arm boards before Armv8.5 and without pointer authentication. macOS's programs are built for newer Macs and do not look at
+`hw.optional.arm.*`. `ikernel` does each missing instruction in software, about 200 times slower.
+
+| What you see | Instruction | What helps |
+| --- | --- | --- |
+| Web pages stay white, WebContent ends | `FRINT32Z`, `FJCVTZS` in code that JavaScriptCore writes | `webkit-plain.py` changes nine words, `ikernel` branches to plain code. `WEBKIT_PLAIN=off` puts the old words back |
+| JavaScript is slow | `BLRAB`, `RETAB`, `BRAB` at each call | `ikernel` writes the plain form at the first trap. Two million times `%`: 2669 to 60 ms |
+| TLS and signatures are slow | The same in `libcorecrypto`, left alone because `cc_fips_test` hashes it | Plain words only in the memory of programs that use it much. 20 P-256 signatures and checks: 2485 to 36 ms |
+| Everything is a little slow | `PACGA` in hot paths | 733 places in the shared cache become a plain `EOR`. This weakens a check against memory corruption a little. `PLAIN_CHECKS=0` turns it off |
+
+Look for `trapped, the 100000th of its kind` in `ikernel.log`. Two such lines at the start come from the self-test. Measure on the board
+itself: another Arm computer may have these instructions without listing them in `/proc/cpuinfo`.
+
+## Programs that hang or do not come back
+
+- **Finder shows no icons and a wheel that never stops.** Twelve programs were closed with `chmod 000`, but launchd still promised to start
+  them. Take the job out instead, in **both** places: `System/Library/xpc/launchd.plist` and the folders `LaunchAgents` and `LaunchDaemons`.
+  Search `launchd.log` for `Missing executable`.
+- **A service never comes back: "Abandoning service instance".** `proc_info` calls 7 and 0x11 to 0x14 were missing in `ikernel`.
+- **The desktop stays black after a wallpaper extension crashed.** `WallpaperAgent` keeps asking the closed connection. Both are restarted.
+- Leave `SetStoreUpdateService.xpc` and `com.apple.BTServer.cloudpairing` on. Others wait for them, or ask without a pause.
+- `launchd` ends idle services with signal 9. That is normal.
+- A signal from Linux does not reach a macOS program. Use macOS's own `killall`.
+- Finder's "Recents" needs the search index, which is off. New windows open the home folder.
+- "Cannot Connect" over the chess board is Game Center. It is gone without the job `com.apple.gamed`.
+
+## Start and login
+
+- **launchd restarts for ever.** The table of devices that `fwprep` makes must fit the kernel. `start-macos.sh` makes the right one and gives up after a few tries.
+- **60 seconds of nothing after the login.** loginwindow waits for a message that never comes. `start-macos.sh` changes its timer to 8 s.
+- **No menu bar until someone clicks.** No program is the active one. A launch agent opens Finder once.
+- `#!` files did not run, which broke Homebrew. The kernel reads the interpreter line now.
+- The left menus need the feature flag `MenuBar/MenuBarQFA`.
+- Settings look new after an update of the kernel: newer ones give each machine its own identity. `start-macos.sh` keeps the old one.
+- macOS shows Pacific time until it is told otherwise.
+
+## Memory
+
+- About 200 processes take some 30 MB each. Siri's word index alone runs once per program, about 400 MB.
+- macOS's pages compress about 5:1. With 6 GB of compressed swap the card stays out of it.
+- `ikernel` keeps shared memory in files in `/opt/idroid/.ikernel-shm`. Mount a tmpfs there.
+- **The desktop picture turns grey** below 12 % of free memory: the program that draws it is ended. macOS's own memory notices are sent first.
+
+## Network, sound, accounts
+
+- **No names for the first minute.** `configd` asks for the router's hardware address through `/dev/bpf` and got no answer. 69 s before, 8 s after.
+- **A USB speaker plays nothing, `usb_set_interface failed (-32)`.** It started in a bad state. `sound-link.py` resets that device (not confirmed yet).
+- `sudo` needs the setuid bits, which are lost when the system image is unpacked. `mac-admin.py` makes the first account an administrator once.
 
 ## Working on it
 
-- **Never start a second `ikernel` on the same root while macOS runs.** It empties the shared files of the first.
-- Do not send many touch events (`IDTC`) over the panel link: WindowServer stops. Send mouse reports (`IDPT`).
-- Killing `malum_gpud` alone restarts WindowServer and ends the login session. Restart the whole service.
-- Record what macOS sends (`MALUM_RECORD=FILE`) and replay it: it shows a broken frame again and again without macOS.
-  Copy the recording away before you stop recording.
-- `configd` needs `/dev/bpfN`, else there is no DNS. The left menus need the feature flag `MenuBar/MenuBarQFA`.
-- macOS shows Pacific time until it is told otherwise. That is not an error of the clock.
-
-## Found on 2026-12-24
-
-- **GPU memory never came back.** The guest's mapping of a buffer outlived `FREE_BO`, so every closed window kept its memory.
-  V3D buffers are pinned (they count as `Unevictable`) and can be neither compressed nor swapped: 2.4 GB of 4 GB after an hour.
-  `v3d_bridge.cpp` remembers where a buffer is mapped and releases that too.
-- **A cool CPU with a high load means waiting.** The GPU daemon had 199 of 210 MB swapped out, and Linux counts programs that wait for
-  the disk as load. The daemon now uses `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`.
-- **CPU and GPU took turns.** The daemon waited for the GPU inside `present`. A thread waits now, and the next frame is prepared meanwhile.
-  Textures and upload memory of the frame under way must stay until it is done. `MALUM_SYNC=1` brings the old order back for comparisons.
-- **`--gpu-only` hid the GPU from WindowServer** ("No suitable Metal devices present after 30 seconds"): programs that are not named must
-  still see the V3D device (`iokit.cpp`).
-- **`#!` files did not run**, which broke Homebrew: the kernel has to read the interpreter line in `posix_spawn` and `execve`.
-- **No menu bar until someone clicks.** After login no program is the active one. A launch agent runs `open -b com.apple.finder` once.
-  `lsappinfo setfront` is refused (-54).
-- **Do not remove `SetStoreUpdateService.xpc`** to save memory: MenuBarAgent and loginwindow each keep a thread waiting for its answer.
-- **60 seconds of "ondemand mode" after login:** loginwindow waits for WindowServer's `kCGSServerPersistentCheckinComplete` with a fixed
-  timer of 60 s; it never comes here. (`com.apple.desktop.ready` does come, after 13 s.) `start-macos.sh` changes the constant to 8 s.
-- **A wrong line in the shader list leaves out draws for good.** `learn-shaders.py` had missed one "spec" line and stored a made function
-  (`TcimXhf_Icir`) as if the library had it. malum_gpud then refuses each draw with it, in every frame and after every restart. Look for
-  `refusal:` in `malum_gpud.log`. The learner now checks names against the library (`--lib`) and drops wrong lines at the start.
-- **System programs tell what they do** with `OS_ACTIVITY_DT_MODE=YES` and a `StandardErrorPath` in their job. Write the labels into
-  `/tmp/macos-diag` on the Pi before a start; the logs are `/private/tmp/diag-LABEL.log`.
-- **Empty folder icons:** `iconservicesagent` puts them together with Metal (and lets go of the GPU after 3 s, so a look at its libraries
-  shows nothing). The V3D plug-in serves WindowServer alone. It gets the software renderer now: `SOFT_METAL` in `start-macos.sh`.
-- `ikernel` made the `RgfxAccelerator` node before the program's name was known, so `--gpu-only` never chose the other plug-in.
-- macOS keeps the icons it made, empty ones too (`/Library/Caches/com.apple.iconservices.store`). Clear them when the way changes.
-- **Half-drawn frames (flicker, windows without contents, the Dock or menu bar gone for a moment):** CoreAnimation gives a frame in
-  several command buffers. The plug-in showed the screen texture at every commit. Now a commit only notes it, and the display's
-  `SwapEnd`, which ikernel reports through method 32 of the V3D client, shows it.
-- A replay must ask for the pixels (`want` in the shared page) and clear the shared picture first, or it saves the picture of the run before.
-- **Specks at rounded corners and in shadows:** QuartzCore draws a map of distances to the corner and tests each result for NaN by its
-  bits (`(x & 0x7c00) == 0x7c00` on a half). The translator widens halves to floats, so the test read the middle of a float's
-  mantissa, and about one pixel in 32 became distance 0. `w16_views` now writes such changes of view out through `pack_half` before
-  `widen_16bit`. It must leave `mov`, `vec` and `bcsel` alone: NIR types their operands uint, but they only carry the value.
-  Checked: replay (137 to 29 marks at the Dock's corner, the rest are icon edges) and on the Pi, no draw refused.
-
-## Speed on a tile GPU (24 December, second part)
-
-Scope: any V3D 7.1 board with Mesa's Gallium driver, unless a line says otherwise.
-
-- **Do not guess which pass is slow; time each job.** `MALUM_JOBTIME=1` prints the time of every job in a replay. Sixty small passes a
-  frame looked like the problem and cost 0.02 ms each. Five passes over most of the screen took the time.
-- **CoreAnimation gives no scissor rectangles.** A small change then loads and stores every tile of a 2560x1440 target. `malum_gpud`
-  computes the box of each draw from its matrix and corner points, and hands Mesa the touched 64-pixel squares (`v3d_next_cover`,
-  `mesa-v3d-partial-tiles.patch`). GPU time of a recorded stream: 7.8 s to 3.6 s, pictures identical.
-- **Copies of the whole screen**: a TFU copy of 2560x1440 is about 6 ms, and there were two in a frame. Each screen-size texture now has a
-  64x64 bitmap of the squares that changed; only those are copied. The two canvases CoreAnimation draws in turn change places.
-  `MALUM_CHECK=1` compares every copy with the source byte by byte. `MALUM_CHECK=2` breaks copies on purpose: it must report errors.
-- **Mesa's fast blit joins a job that is still open.** If that job covers only a part of the target, tiles outside it are not written.
-  `v3d_blit.c` in the patch extends the job first.
-- **The viewer drew every frame a second time**, and again for each move of the pointer: 23 % of the GPU. With `gpu_mod` 0 the frames now
-  lie in linear buffers made by the display driver (vc4), and `hdmi-panel` puts them on the primary plane and the pointer on the cursor plane, in
-  one atomic commit per refresh. The frame cannot stay in V3D's own tiled layout (UIF): the Pi 5's display hardware does not read it.
-  Four buffers are needed (shown, next, newest, being drawn). Turn off: `touch /opt/idroid/no-scanout`, or `HDMI_PANEL_GPU=1` for the viewer.
-- **Red and blue changed places after that:** format 80 (BGRA8) has blue first in memory, so the buffer is `XRGB8888`, not `XBGR8888`.
-  The tiled path has the opposite order because its last copy swaps them. Compare a screenshot with a known colour after each change of path.
-- **Arguments of a draw were sent whole** (4 KB for each bound buffer, 17 KB a draw). The daemon now tells the plug-in once per pipeline
-  how far each shader reads (`MG_NEEDS`).
-- **`PACGA` traps on a Cortex-A76 (Armv8.0 to 8.2 boards).** macOS signs data with it in hot paths, and each one went through a signal handler. `start-macos.sh`
-  replaces 733 places in the shared cache by a plain `EOR` (`PLAIN_CHECKS`). This weakens a check of macOS against memory
-  corruption a little. `PLAIN_CHECKS=0` in `idroid.txt` turns it off.
-- **An application's own shaders do not run through `malum_gpud`** (they do through `gpu-host`, see the next part). The plug-in drops the library an application passes and answers with built-in shaders, so
-  the 3D showcase and the 50 passes above only prove the way to the hardware, not that any application can draw.
-
-## Applications' own Metal, web pages, and coming back after a crash (24 December, third part)
-
-- **A program that is not on the `app-metal` list has no Metal device at all.** Some do not check: Weather reads a null pointer in the VFX
-  framework at its start. Use `all`.
-- **Web pages stay white, WebContent ends with an illegal instruction.** Scope: Arm boards before Armv8.5. JavaScriptCore is built for newer
-  Macs and writes `FRINT32Z` and `FJCVTZS` into the code it makes, whatever `hw.optional.arm.*` says. `ikernel` does both in software. A
-  trap costs about 200 times the instruction, so `webkit-plain.py` changes the nine places that write `FRINT32Z`, and `ikernel` replaces an
-  `FJCVTZS` by a branch to plain code at its first trap. `WEBKIT_PLAIN=off` in `idroid.txt` puts the original words back.
-  Checked: the test scripts give the same results as Node.
-- **A service that ended never comes back; `launchd.log` says "Abandoning service instance".** `launchd` ends services through `proc_info`
-  calls 7 and 0x11 to 0x14, and `ikernel` answered "not supported". Fixed in the iDroid fork: 30 such lines in a short session before, 0 after.
-- **The desktop stays black after a wallpaper extension crashed.** `WallpaperAgent` goes on asking the dead connection. `ikernel` ends it with
-  the extension, `launchd` starts both: back after 3 s.
-- **After a GPU reset nothing draws right.** Vulkan's device is lost for good. `gpu-host` now ends (`RVG_EXIT_WHEN_LOST=1`) and is started again;
-  background programs that drew with it end too, `loginwindow`, applications and the wallpaper stay. Tested by ending `gpu-host`, not with a
-  real reset.
-- **Programs ended while the compressed memory was almost empty.** `ikernel` looked at the available memory only. It now sends macOS's own
-  memory pressure notices first.
-- **Never give imported memory to a CPU job of the V3D kernel driver** (indirect dispatch, timestamp copy): it reads a null pointer. The
-  driver patch copies through a buffer of its own.
-- **16 lanes ask for 16 textures, 15 get the first one's.** The TMU takes a parameter from a register in lane 0 only. The patch moves the
-  address there (`BALLOT`, `SHUFFLE`). `v3d/vktest/t.c` checks it.
-
-## Signed branches, crypto and the first minute without a network (24 December, fourth part)
-
-Scope: Arm boards without pointer authentication (FEAT_PAuth), such as every Cortex-A76. All figures are from a Pi 5.
-
-- **Each call in JavaScript's compiled code trapped** (`BLRAB`, `RETAB`, `BRAB`, about 1.3 microseconds each). `ikernel` now writes the plain
-  form over the word at its first trap. Two million times `%`: 2669 ms to 60 ms; array index from a double: 8553 to 379; `Math.round`: 1404 to
-  38. Same results.
-- **So did each call inside `libcorecrypto`.** iDroid leaves that library alone because `cc_fips_test` hashes it at each start. It still does:
-  the file and the test's own memory stay as they are, and only programs that use it much get plain words, in their own memory. Twenty P-256
-  signatures made and checked: 2485 ms to 36 ms; 20000 HMAC-SHA256: 713 to 19.
-- **Measure speed on the board itself.** Another Arm computer may have these instructions in hardware without listing them in `/proc/cpuinfo`.
-  Look for `trapped, the 100000th of its kind` in `ikernel.log`. Two such lines at the start come from the self-test.
-- **No name lookups for the first minute.** `configd` asks for the router's hardware address through `/dev/bpf` before it publishes the network,
-  and `ikernel`'s stand-in never answered. It now answers from Linux's table: network after 8 s, 69 s before.
-- **`killall` failed** (`could not get size from sysctl(KERN_PROC)`): `ikernel` had no process list. It has now. `top` does not work yet.
+- **Never restart macOS while its screen saver runs.** It comes back locked and asks for the password.
+- **Every letter is a menu command.** A Command key was held when the web panel's page lost the keyboard. The panel lets go of it now. `ikernel`
+  counts held keys for each connection, so another program cannot let go of it.
+- **Never start a second `ikernel` on a root that is in use.** It empties the shared files of the first.
+- Send mouse reports (`IDPT`), not many touch events (`IDTC`): WindowServer stops.
+- Killing `malum_gpud` alone ends the login session. Restart the whole service.
+- Record what macOS sends (`MALUM_RECORD=FILE`) and replay it. Copy the recording away before you stop. A replay must ask for the pixels
+  (`want` in the shared page) and clear the shared picture first, or it saves the picture of the run before.
+- A system program writes a log when its label is in `/tmp/macos-diag` before a start: `/private/tmp/diag-LABEL.log`.
+- `top`, `log show` and `timeout` of macOS do not work here.

@@ -392,9 +392,17 @@ if [ "$GPU_MODE" = "v3d" ]; then
   fi
 
   rm -f /opt/idroid/root/private/tmp/idroid-settled
-  setsid bash -c 'from=$(stat -c %s "$0" 2>/dev/null || echo 0); for n in $(seq 1 170); do sleep 1
-    if command tail -c +$((from + 1)) "$0" | grep -aq "^warmed "; then sleep 3; touch "$1"; exit; fi; done; touch "$1"' \
-    /opt/idroid/malum_gpud.log /opt/idroid/root/private/tmp/idroid-settled </dev/null >/dev/null 2>&1 &
+  # The file settled says: the login is over. That is when the GPU program has its shaders, the Dock has run for 5 s and the
+  # processor had two calm seconds, or 40 s without. Not earlier: macOS empties /private/tmp at its start, and the file went with it.
+  setsid bash -c 'from=$(stat -c %s "$0" 2>/dev/null || echo 0); calm=0; warm=0
+    busy() { read -r _ a b c d _ < /proc/stat; sleep 1; read -r _ e f g h _ < /proc/stat; echo $((100 * (e+f+g-a-b-c) / (e+f+g+h-a-b-c-d+1))); }
+    for n in $(seq 1 170); do b=$(busy)
+      [ $warm = 1 ] || { command tail -c +$((from + 1)) "$0" | grep -aq "^warmed " && warm=1; }
+      d=$(pgrep -x Dock | head -1); [ -n "$d" ] && d=$(ps -o etimes= -p "$d")
+      if [ $warm = 1 ] && [ "${d:-0}" -ge 5 ] && [ "$b" -lt 70 ]; then calm=$((calm + 1)); else calm=0; fi
+      { [ $calm -ge 2 ] || { [ $warm = 1 ] && [ "${d:-0}" -ge 40 ]; }; } && break
+    done; echo "settled after $n s"; touch "$1"' \
+    /opt/idroid/malum_gpud.log /opt/idroid/root/private/tmp/idroid-settled </dev/null >/opt/idroid/settled.log 2>&1 &
 
   # Video: HEVC is decoded by the Pi 5's own decoder (moving wallpaper, screen saver, QuickTime Player, Photos, Safari).
   # HEVC=0 leaves it to macOS, on the CPU. The program is started again when it ends; without it macOS decodes by itself.

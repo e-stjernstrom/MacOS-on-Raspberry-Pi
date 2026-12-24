@@ -1,14 +1,44 @@
 --- a/src/compiler/air/air_metal.c
 +++ b/src/compiler/air/air_metal.c
-@@ -52,6 +52,7 @@
+@@ -30,8 +30,13 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/mman.h>
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #include <time.h>
++#include <unistd.h>
+ #ifdef __APPLE__
+ #include <malloc/malloc.h>
+ #include <sys/sysctl.h>
+@@ -52,8 +57,11 @@
  #include "drm-uapi/drm_fourcc.h"
  #include "util/blend.h"
  #include "util/blob.h"
 +#include "util/set.h"
  #include "util/driconf.h"
  #include "util/mesa-blake3.h"
++#include "util/u_atomic.h"
++#include "c11/threads.h"
  #include "util/simple_mtx.h"
-@@ -363,6 +364,10 @@
+ #include "util/xmlconfig.h"
+ #include "target-helpers/inline_sw_helper.h"
+@@ -318,6 +326,11 @@
+    unsigned declared_bits;         /* 16 for half/short/ushort, 32 for the rest */
+ };
+ 
++static nir_shader *air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *entry,
++                                   const struct air_to_nir_options *opts,
++                                   const nir_shader_compiler_options *nir_options,
++                                   struct air_shader_info *info, const char **error);
++
+ struct rwa_compute {
+    struct rwa_device *device;
+    void *mem_ctx;                 /* the translation: NIR, info, and the strings in it */
+@@ -363,6 +376,10 @@
      * per index, as the first index bound to it, and the offset each is bound at, two words
      * an index; and what the compiled state was folded from */
     unsigned buffer_ids[64], cso_buffer_ids[64];
@@ -19,7 +49,7 @@
  };
  
  /* The argument-buffer recorder, whose own block is further down beside the encode calls
-@@ -465,37 +470,58 @@
+@@ -465,37 +482,58 @@
   * load, a constant, a phi or a select, what reads it; an 8-bit one is an integer. The freedreno screen
   * never gets here: the Adreno has a half register file and ir3 takes narrow types as they are.
   */
@@ -91,7 +121,7 @@
  }
  
  static bool
-@@ -504,7 +530,7 @@
+@@ -504,7 +542,7 @@
     if (def->bit_size == 8)
        return true;
     nir_instr *p = nir_def_instr(def);
@@ -100,7 +130,7 @@
        nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[nir_instr_as_alu(p)->op].output_type);
        if (base == nir_type_int || base == nir_type_uint)
           return true;
-@@ -564,6 +590,98 @@
+@@ -564,6 +602,98 @@
     return size == 8 || size == 16 ? nir_alu_type_get_base_type(t) | 32 : t;
  }
  
@@ -199,7 +229,7 @@
  static bool
  widen_16bit(nir_shader *nir)
  {
-@@ -1220,6 +1338,7 @@
+@@ -1220,6 +1350,7 @@
        NIR_PASS(_, nir, nir_lower_pack);
        NIR_PASS(_, nir, nir_opt_copy_prop);
        NIR_PASS(_, nir, nir_opt_dce);
@@ -207,7 +237,7 @@
        NIR_PASS(_, nir, widen_16bit);
        /* nor a fused multiply-add: TGSI's MAD is not one, and nir_to_tgsi has no case for ffma
         * ("Unknown NIR opcode: ffma", QuartzCore's simple_rim_lpf): split, as for llvmpipe below */
-@@ -1249,6 +1368,7 @@
+@@ -1249,6 +1380,7 @@
        NIR_PASS(_, nir, nir_lower_pack);
        NIR_PASS(_, nir, nir_opt_copy_prop);
        NIR_PASS(_, nir, nir_opt_dce);
@@ -215,7 +245,7 @@
        NIR_PASS(_, nir, widen_16bit);
        NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
        NIR_PASS(_, nir, nir_opt_dce);
-@@ -2716,6 +2836,19 @@
+@@ -2716,6 +2848,19 @@
     return texture_of_shape(device, shape, NULL, why, why_size);
  }
  
@@ -235,7 +265,18 @@
  struct rwa_texture *
  rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
                           int surface_id, unsigned offset, unsigned row_bytes, char *why,
-@@ -4296,6 +4429,27 @@
+@@ -4121,8 +4266,8 @@
+       .num_linked = num_linked,
+    };
+    const char *error;
+-   compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,
+-                             device->nir_options, &compute->info, &error);
++   compute->nir = air_to_nir_kept(compute->mem_ctx, bitcode, size, entry, &options,
++                                  device->nir_options, &compute->info, &error);
+    if (!compute->nir) {
+       /* The sentence the translator wrote, which is the one that matters: it begins
+        * with its own category (reader, stage, interface, instruction, intrinsic) and
+@@ -4296,6 +4441,27 @@
   * threadgroup size into the code, so the shader as translated has to stay untouched for
   * the next size.
   */
@@ -263,7 +304,7 @@
  static void *
  compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
                    char *why, size_t why_size)
-@@ -4308,6 +4462,7 @@
+@@ -4308,6 +4474,7 @@
     if (compute->cso && compute->cso_block[0] == block[0] &&
         compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
         compute->cso_guarded == guarded &&
@@ -271,7 +312,7 @@
         (!compute->info.compares_buffers ||
          !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
         (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
-@@ -4334,6 +4489,9 @@
+@@ -4334,6 +4501,9 @@
     fold_buffer_ids(cs, compute->buffer_ids);
     if (guarded)
        guard_grid(cs, (unsigned)grid_slot);
@@ -281,7 +322,7 @@
  
     finalize_for_gallium(cs, device->screen);
  
-@@ -4362,7 +4520,9 @@
+@@ -4362,7 +4532,9 @@
        struct pipe_compute_state_object_info si = { 0 };
        device->pipe->get_compute_state_info(device->pipe, cso, &si);
        unsigned threads = block[0] * block[1] * block[2];
@@ -292,7 +333,7 @@
           say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the "
                              "compiled shader takes at most %u: it uses too many "
                              "registers for a group that large", threads, si.max_threads);
-@@ -4377,6 +4537,7 @@
+@@ -4377,6 +4549,7 @@
     compute->cso_block[2] = block[2];
     memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
     compute->cso_guarded = guarded;
@@ -300,7 +341,7 @@
     memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
     return cso;
  }
-@@ -5459,7 +5620,7 @@
+@@ -5459,7 +5632,7 @@
        h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
     }
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -309,7 +350,7 @@
     for (unsigned i = 0; i < fb.nr_cbufs; i++) {
        if (!color[i])
           continue;
-@@ -5532,7 +5693,12 @@
+@@ -5532,7 +5705,12 @@
              size[0], size[1], MAX2(size[2], 1u), &box);
     /* a multisample source into a one-sample destination is a resolve, which only a blit does */
     if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
@@ -323,7 +364,7 @@
        pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
                                   layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
                                   src_level, &box);
-@@ -5554,6 +5720,22 @@
+@@ -5554,6 +5732,22 @@
     return 0;
  }
  
@@ -346,7 +387,7 @@
  int
  rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
                  size_t dst_offset, size_t size, char *why, size_t why_size)
-@@ -5795,6 +5977,16 @@
+@@ -5795,6 +5989,16 @@
        }
     }
  
@@ -363,7 +404,7 @@
     void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
     if (!cso)
        return -1;
-@@ -5833,7 +6025,7 @@
+@@ -5833,7 +6037,7 @@
     pipe->launch_grid(pipe, &grid);
     /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
      * here as after a draw) */
@@ -372,7 +413,7 @@
        pipe->flush(pipe, NULL, 0);
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
-@@ -5842,7 +6034,8 @@
+@@ -5842,7 +6046,8 @@
      * and call it a result. rwa_finish is for a caller that wants to wait again, or to
      * wait for work dispatched through another pipeline of the same device.
      */
@@ -382,7 +423,7 @@
     unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
     return rc;
  }
-@@ -5853,6 +6046,25 @@
+@@ -5853,6 +6058,25 @@
     return finish_or_say_why(device, false, "work", why, why_size);
  }
  
@@ -408,7 +449,295 @@
  /*
   * ---------------------------------------------------------------------------------------
   * Drawing.
-@@ -7261,6 +7473,18 @@
+@@ -6127,8 +6351,8 @@
+    };
+    struct air_shader_info info = { 0 };
+    const char *error;
+-   nir_shader *nir = air_to_nir(mem_ctx, bitcode, size, entry, &options,
+-                                device->nir_options, &info, &error);
++   nir_shader *nir = air_to_nir_kept(mem_ctx, bitcode, size, entry, &options,
++                                     device->nir_options, &info, &error);
+    if (!nir) {
+       say(why, why_size, "%s", error ? error : "the module could not be translated");
+       ralloc_free(mem_ctx);
+@@ -7104,6 +7328,76 @@
+ static unsigned translations_next;
+ static simple_mtx_t translation_lock = SIMPLE_MTX_INITIALIZER;
+ 
++/*
++ * AND KEPT ON DISK. At each start the display server's program makes some 240 pipelines; nearly all
++ * of their time was this translation (0.6 s each, three processors for 50 s, just while macOS logs
++ * in). With MESA_SHADER_CACHE_DIR set, each translation is a file there, in a folder named after
++ * this program's own bytes: another version starts an empty one and removes the old.
++ * Nothing is then kept in memory: reading a file takes a few milliseconds, and thirty-two of the
++ * large ones held more than 100 MB.
++ */
++static char translations_path[400];
++static once_flag translations_once = ONCE_FLAG_INIT;
++
++static void
++translations_open(void)
++{
++   const char *base = getenv("MESA_SHADER_CACHE_DIR");
++   if (!base || !*base || strlen(base) > 300 || getenv("RWA_NO_KEEP"))
++      return;
++   /* the program's own bytes are its version (7 MB, some milliseconds) */
++   struct stat st;
++   int self = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
++   void *text = self >= 0 && fstat(self, &st) == 0 ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, self, 0) : MAP_FAILED;
++   if (self >= 0)
++      close(self);
++   if (text == MAP_FAILED)
++      return;
++   blake3_hash version;
++   _mesa_blake3_compute(text, st.st_size, version);
++   munmap(text, st.st_size);
++   char hex[BLAKE3_HEX_LEN], name[80];
++   _mesa_blake3_format(hex, version);
++   snprintf(name, sizeof(name), "air-%.16s", hex);
++   mkdir(base, 0755);
++   DIR *d = opendir(base);
++   for (struct dirent *e; d && (e = readdir(d));) {
++      if (strncmp(e->d_name, "air-", 4) || !strcmp(e->d_name, name))
++         continue;
++      char old[700];
++      snprintf(old, sizeof(old), "%s/%s", base, e->d_name);
++      DIR *o = opendir(old);
++      for (struct dirent *f; o && (f = readdir(o));)
++         if (f->d_name[0] != '.')
++            unlinkat(dirfd(o), f->d_name, 0);
++      if (o)
++         closedir(o);
++      rmdir(old);
++   }
++   if (d)
++      closedir(d);
++   char path[400];
++   snprintf(path, sizeof(path), "%s/%s", base, name);
++   if (mkdir(path, 0755) && errno != EEXIST)
++      return;
++   strcpy(translations_path, path);
++}
++
++/* "" when nothing is kept on disk */
++static const char *
++translations_dir(void)
++{
++   call_once(&translations_once, translations_open);
++   return translations_path;
++}
++
++static void
++key_constant(struct mesa_blake3 *h, const struct air_constant_value *c)
++{
++   const uint64_t v[6] = { c->index, c->bits, c->more[0], c->more[1], c->more[2], c->undefined };
++   _mesa_blake3_update(h, v, sizeof(v));
++}
++
+ static void
+ translation_key(const void *bitcode, size_t size, const char *entry,
+                 const struct air_to_nir_options *opts, const nir_shader_compiler_options *nir_options,
+@@ -7114,10 +7408,14 @@
+    _mesa_blake3_update(&h, &size, sizeof(size));
+    _mesa_blake3_update(&h, bitcode, size);
+    _mesa_blake3_update(&h, entry ? entry : "", entry ? strlen(entry) + 1 : 1);
+-   _mesa_blake3_update(&h, &nir_options, sizeof(nir_options));
++   /* on disk the program's own version stands for the options, whose address is another in each run */
++   if (*translations_dir())
++      _mesa_blake3_update(&h, translations_dir(), strlen(translations_dir()));
++   else
++      _mesa_blake3_update(&h, &nir_options, sizeof(nir_options));
+    _mesa_blake3_update(&h, &opts->num_constants, sizeof(opts->num_constants));
+    for (unsigned i = 0; i < opts->num_constants; i++)
+-      _mesa_blake3_update(&h, &opts->constants[i], sizeof(opts->constants[i]));
++      key_constant(&h, &opts->constants[i]);
+    _mesa_blake3_update(&h, &opts->num_linked, sizeof(opts->num_linked));
+    for (unsigned i = 0; i < opts->num_linked; i++) {
+       const struct air_linked_function *l = &opts->linked[i];
+@@ -7126,7 +7424,7 @@
+       _mesa_blake3_update(&h, &l->size, sizeof(l->size));
+       _mesa_blake3_update(&h, l->bitcode, l->size);
+       for (unsigned k = 0; k < l->num_constants; k++)
+-         _mesa_blake3_update(&h, &l->constants[k], sizeof(l->constants[k]));
++         key_constant(&h, &l->constants[k]);
+    }
+    _mesa_blake3_update(&h, &opts->library_wrapper, sizeof(opts->library_wrapper));
+    /* and the layout a [[stage_in]] is read out of: one kernel or post-tessellation vertex function
+@@ -7184,6 +7482,156 @@
+       d->notes[i] = info_strdup(mem, s->notes[i]);
+ }
+ 
++static void
++put_text(struct blob *b, const char *t)
++{
++   blob_write_uint8(b, t != NULL);
++   if (t)
++      blob_write_string(b, t);
++}
++
++static const char *
++get_text(struct blob_reader *r, void *mem)
++{
++   if (!blob_read_uint8(r))
++      return NULL;
++   const char *t = blob_read_string(r);
++   return t ? ralloc_strdup(mem, t) : NULL;
++}
++
++/* count things of `each` bytes, as they lie in memory; pointers in them are set again by the caller */
++static void *
++get_array(struct blob_reader *r, void *mem, size_t count, size_t each)
++{
++   if (!count)
++      return NULL;
++   const void *p = count <= SIZE_MAX / each ? blob_read_bytes(r, count * each) : NULL;
++   return p ? ralloc_memdup(mem, p, count * each) : NULL;
++}
++
++struct translation_head {
++   char magic[8];
++   uint64_t size;
++   blake3_hash sum;   /* of what follows: a file cut short by a loss of power is made again */
++};
++#define TRANSLATION_MAGIC "airnir1"
++
++static void
++translation_file(const blake3_hash key, char path[500])
++{
++   char hex[BLAKE3_HEX_LEN];
++   _mesa_blake3_format(hex, key);
++   snprintf(path, 500, "%s/%s", translations_dir(), hex);
++}
++
++static void
++translation_write(const blake3_hash key, const nir_shader *nir, const struct air_shader_info *s)
++{
++   struct blob b;
++   blob_init(&b);
++   blob_write_bytes(&b, s, sizeof(*s));
++   put_text(&b, s->entry_point);
++   blob_write_bytes(&b, s->resources, s->num_resources * sizeof(*s->resources));
++   for (unsigned i = 0; i < s->num_resources; i++) {
++      put_text(&b, s->resources[i].name);
++      put_text(&b, s->resources[i].type_name);
++   }
++   blob_write_bytes(&b, s->varyings, s->num_varyings * sizeof(*s->varyings));
++   for (unsigned i = 0; i < s->num_varyings; i++)
++      put_text(&b, s->varyings[i].name);
++   blob_write_bytes(&b, s->vertex_attributes, s->num_vertex_attributes * sizeof(*s->vertex_attributes));
++   for (unsigned i = 0; i < s->num_vertex_attributes; i++) {
++      put_text(&b, s->vertex_attributes[i].name);
++      put_text(&b, s->vertex_attributes[i].type_name);
++      put_text(&b, s->vertex_attributes[i].function_constant);
++   }
++   blob_write_bytes(&b, s->argbuf_sets, s->num_argbuf_sets * sizeof(*s->argbuf_sets));
++   blob_write_bytes(&b, s->argbuf_values, s->num_argbuf_values * sizeof(*s->argbuf_values));
++   for (unsigned i = 0; i < s->num_argbuf_values; i++)
++      put_text(&b, s->argbuf_values[i].name);
++   blob_write_bytes(&b, s->constant_data, s->constant_data_size);
++   for (unsigned i = 0; i < s->num_notes; i++)
++      put_text(&b, s->notes[i]);
++   nir_serialize(&b, nir, false);
++   if (!b.out_of_memory) {
++      struct translation_head head = { TRANSLATION_MAGIC, b.size };
++      _mesa_blake3_compute(b.data, b.size, head.sum);
++      static unsigned serial;
++      char path[500], part[540];
++      translation_file(key, path);
++      snprintf(part, sizeof(part), "%s.%u", path, p_atomic_inc_return(&serial));
++      int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++      if (fd >= 0) {
++         bool ok = write(fd, &head, sizeof(head)) == sizeof(head) && write(fd, b.data, b.size) == (ssize_t)b.size;
++         close(fd);
++         if (!ok || rename(part, path))
++            unlink(part);
++      }
++   }
++   blob_finish(&b);
++}
++
++static nir_shader *
++translation_read(const blake3_hash key, void *mem, const nir_shader_compiler_options *nir_options,
++                 struct air_shader_info *d)
++{
++   char path[500];
++   translation_file(key, path);
++   int fd = open(path, O_RDONLY | O_CLOEXEC);
++   struct stat st;
++   if (fd < 0)
++      return NULL;
++   uint8_t *data = fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof(struct translation_head)
++                      ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0) : MAP_FAILED;
++   close(fd);
++   if (data == MAP_FAILED)
++      return NULL;
++   const struct translation_head *head = (const void *)data;
++   nir_shader *nir = NULL;
++   blake3_hash sum;
++   if (memcmp(head->magic, TRANSLATION_MAGIC, 8) || head->size != st.st_size - sizeof(*head))
++      goto out;
++   _mesa_blake3_compute(data + sizeof(*head), head->size, sum);
++   if (memcmp(sum, head->sum, sizeof(sum)))
++      goto out;
++
++   struct blob_reader r;
++   blob_reader_init(&r, data + sizeof(*head), head->size);
++   blob_copy_bytes(&r, d, sizeof(*d));
++   d->entry_point = get_text(&r, mem);
++   d->resources = get_array(&r, mem, d->num_resources, sizeof(*d->resources));
++   for (unsigned i = 0; d->resources && i < d->num_resources; i++) {
++      d->resources[i].name = get_text(&r, mem);
++      d->resources[i].type_name = get_text(&r, mem);
++   }
++   d->varyings = get_array(&r, mem, d->num_varyings, sizeof(*d->varyings));
++   for (unsigned i = 0; d->varyings && i < d->num_varyings; i++)
++      d->varyings[i].name = get_text(&r, mem);
++   d->vertex_attributes = get_array(&r, mem, d->num_vertex_attributes, sizeof(*d->vertex_attributes));
++   for (unsigned i = 0; d->vertex_attributes && i < d->num_vertex_attributes; i++) {
++      d->vertex_attributes[i].name = get_text(&r, mem);
++      d->vertex_attributes[i].type_name = get_text(&r, mem);
++      d->vertex_attributes[i].function_constant = get_text(&r, mem);
++   }
++   d->argbuf_sets = get_array(&r, mem, d->num_argbuf_sets, sizeof(*d->argbuf_sets));
++   d->argbuf_values = get_array(&r, mem, d->num_argbuf_values, sizeof(*d->argbuf_values));
++   for (unsigned i = 0; d->argbuf_values && i < d->num_argbuf_values; i++)
++      d->argbuf_values[i].name = get_text(&r, mem);
++   d->constant_data = get_array(&r, mem, d->constant_data_size, 1);
++   d->notes = d->num_notes ? rzalloc_array(mem, const char *, d->num_notes) : NULL;
++   for (unsigned i = 0; d->notes && i < d->num_notes; i++)
++      d->notes[i] = get_text(&r, mem);
++   if (!r.overrun)
++      nir = nir_deserialize(mem, nir_options, &r);
++   if (nir && r.overrun) {
++      ralloc_free(nir);
++      nir = NULL;
++   }
++out:
++   munmap(data, st.st_size);
++   return nir;
++}
++
+ /* air_to_nir through the cache: what it returns is mem_ctx's, as air_to_nir's own is */
+ static nir_shader *
+ air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *entry,
+@@ -7192,6 +7640,16 @@
+ {
+    blake3_hash key;
+    translation_key(bitcode, size, entry, opts, nir_options, key);
++   if (*translations_dir()) {
++      nir_shader *nir = translation_read(key, mem_ctx, nir_options, info);
++      if (nir)
++         return nir;
++      memset(info, 0, sizeof(*info));
++      nir = air_to_nir(mem_ctx, bitcode, size, entry, opts, nir_options, info, error);
++      if (nir)
++         translation_write(key, nir, info);
++      return nir;
++   }
+    simple_mtx_lock(&translation_lock);
+    for (unsigned i = 0; i < TRANSLATION_CACHE; i++) {
+       struct translation_entry *e = &translations[i];
+@@ -7261,6 +7719,18 @@
      * compute state there is no threadgroup size to recompile for
      */
     void *vs_cso, *fs_cso;
@@ -427,7 +756,7 @@
     void *blend, *dsa, *rast, *rast_scissor, *velem;
     /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
      * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
-@@ -7510,6 +7734,228 @@
+@@ -7510,6 +7980,228 @@
     return cso;
  }
  
@@ -656,7 +985,7 @@
  /* A pipeline's stage given back: deleted when no other pipeline has it (make_stage_cso). */
  static void
  release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
-@@ -7902,7 +8348,7 @@
+@@ -7902,7 +8594,7 @@
                   offsetof(struct rwa_render_shape, color_blend_count) == 1048,
                "struct rwa_render_shape is not the shape metal_driver.m asserts: a field "
                "was added in the middle, or only one of the two copies was rebuilt");
@@ -665,7 +994,7 @@
                   offsetof(struct rwa_render_info, vertex_argbuf_mask) == 100 &&
                   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
                "struct rwa_render_info is not the shape metal_driver.m asserts, and this "
-@@ -8691,6 +9137,7 @@
+@@ -8691,6 +9383,7 @@
        goto fail;
     }
     slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
@@ -673,7 +1002,7 @@
     count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
                     &out.fragment_textures, &out.fragment_samplers);
     out.fragment_writes_depth = fragment_writes_depth(fs) ? 1 : 0;
-@@ -8800,6 +9247,7 @@
+@@ -8800,6 +9493,7 @@
         * attribute nothing reads has no fetch to configure.
         */
        slot_shapes(vs, render->vert_slots, render->vert_compare_sampler);
@@ -681,7 +1010,7 @@
        unsigned vtex = 0, vsamp = 0;
        count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
        render->generated_vertex = false;
-@@ -8851,11 +9299,14 @@
+@@ -8851,11 +9545,14 @@
     lib_pipe_enter();
     locked = true;
     double t_cso = cost_now_ms();
@@ -699,7 +1028,7 @@
        goto fail;
     t_cso = cost_now_ms();
     render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
-@@ -9083,6 +9534,13 @@
+@@ -9083,6 +9780,13 @@
        pipe->bind_vs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_VERTEX, render->vs_cso);
     }
@@ -713,7 +1042,7 @@
     if (render->fs_cso) {
        pipe->bind_fs_state(pipe, NULL);
        release_stage_cso(render->device, MESA_SHADER_FRAGMENT, render->fs_cso);
-@@ -9216,6 +9674,14 @@
+@@ -9216,6 +9920,14 @@
  rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  char *why, size_t why_size)
  {
@@ -728,7 +1057,7 @@
     struct rwa_device *device = render->device;
     struct pipe_context *pipe = device->pipe;
     const char *fname = render->finfo.entry_point ? render->finfo.entry_point
-@@ -9510,7 +9976,9 @@
+@@ -9510,7 +10222,9 @@
      * description held by value in the framebuffer state (no create_surface, no reference to
      * give back): the texture, its format, level 0 and layer 0.
      */
@@ -739,7 +1068,7 @@
      * drivers take the pass's sample count off the attachments instead
      * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
      * field left at zero that happens to mean "one sample" is a thing to be found out by
-@@ -9518,7 +9986,7 @@
+@@ -9518,7 +10232,7 @@
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                          .nr_cbufs = draw->color_count,
@@ -748,7 +1077,7 @@
     for (unsigned i = 0; i < draw->color_count; i++) {
        fb.cbufs[i].texture = draw->color[i]->res;
        fb.cbufs[i].format = TEXFMT(draw->color[i]);
-@@ -9589,7 +10057,7 @@
+@@ -9589,7 +10303,7 @@
     pipe->bind_rasterizer_state(pipe, rast);
     pipe->bind_vs_state(pipe, render->vs_cso);
     void *probe_fs = (probe_flags() & 2) ? probe_white_fs(device) : NULL;
@@ -757,7 +1086,7 @@
  
     /*
      * The vertex state, bound on BOTH paths and never NULL.
-@@ -9829,7 +10297,7 @@
+@@ -9829,7 +10543,7 @@
         * finish metal_sync=1 waits for does. (The black ground once laid to its absence was a run
         * too short to reach the fourth frame: Documentation/metal-glass.md. The phone's GPU is not
         * touched.) */

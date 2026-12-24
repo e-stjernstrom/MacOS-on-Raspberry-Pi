@@ -86,7 +86,7 @@ const metaEl = document.getElementById('meta');
 const lockPill = document.getElementById('lockPill');
 
 function post(path, body) {
-  fetch(path, {
+  return fetch(path, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body),
@@ -218,23 +218,36 @@ const HID = {
   ControlRight:0xE4, ShiftRight:0xE5, AltRight:0xE6, MetaRight:0xE7,
 };
 
+// Keys go one after the other: two requests at the same time may arrive in the wrong order. A key that is held when
+// this page loses the keyboard (Esc, another window) is let go, or macOS would hold it for ever: Command, for one,
+// turns the next letters into menu commands.
+const held = new Set();
+let keyLine = Promise.resolve();
+function sendKey(usage, down) {
+  if (down) held.add(usage); else held.delete(usage);
+  keyLine = keyLine.then(() => post('/api/hidkey', {usage, down})).catch(() => {});
+}
+function letGo() { for (const u of [...held]) sendKey(u, 0); }
+
 document.addEventListener('keydown', (e) => {
   if (document.pointerLockElement !== img) return;
   if (e.code === 'Escape') return; // let browser unlock pointer
   const u = HID[e.code];
   if (u !== undefined) {
     e.preventDefault();
-    post('/api/hidkey', {usage: u, down: 1});
+    sendKey(u, 1);
   }
 });
 document.addEventListener('keyup', (e) => {
-  if (document.pointerLockElement !== img) return;
   const u = HID[e.code];
-  if (u !== undefined) {
+  if (u !== undefined && held.has(u)) {
     e.preventDefault();
-    post('/api/hidkey', {usage: u, down: 0});
+    sendKey(u, 0);
   }
 });
+document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement !== img) letGo(); });
+window.addEventListener('blur', letGo);
+document.addEventListener('visibilitychange', () => { if (document.hidden) letGo(); });
 
 function combo(usages) { post('/api/combo', {usages}); }
 function spotlight() { combo([0xE3, 0x2C]); }

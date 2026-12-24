@@ -38,17 +38,12 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 export PATH="/usr/local/go/bin:$PATH"
 
-echo "=== [4/6] Cloning tiann/iDroid, applying Pi 5 Cortex-A76 patch, and building ikernel + fwprep ==="
-if [ ! -d "$IDROID_SRC/.git" ]; then
-  git clone --depth 1 https://github.com/tiann/iDroid.git "$IDROID_SRC"
-fi
-cd "$IDROID_SRC"
-if git apply --check "$SCRIPT_DIR/patches/idroid-pi5-cortex-a76-macos27.patch" 2>/dev/null; then
-  git apply "$SCRIPT_DIR/patches/idroid-pi5-cortex-a76-macos27.patch"
-  echo "Applied idroid-pi5-cortex-a76-macos27.patch"
-else
-  echo "Patch already applied (or upstream changed) — continuing."
-fi
+echo "=== [4/6] Getting ikernel with the Raspberry Pi 5 changes, and building ikernel + fwprep ==="
+# The branch pi5-v3d is tiann/iDroid with the Pi 5 work merged in; both programs must come from the same source.
+# It lies beside the repository this script came from: same owner, name iDroid. IDROID_REPO names another place.
+HERE_FROM="$(git -c safe.directory='*' -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
+IDROID_REPO="${IDROID_REPO:-${HERE_FROM%/*}/iDroid.git}"
+[ -d "$IDROID_SRC/.git" ] || git clone --depth 1 --branch "${IDROID_BRANCH:-pi5-v3d}" "$IDROID_REPO" "$IDROID_SRC"
 
 cmake -S "$IDROID_SRC" -B "$IDROID_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C "$IDROID_BUILD" ikernel
@@ -58,16 +53,20 @@ rm -rf "$IDROID_BUILD"
 cd "$IDROID_SRC/tools/fwprep"
 go build -o /usr/local/bin/fwprep .
 chmod 755 /usr/local/bin/fwprep
+install -d /opt/idroid && install -m 755 /usr/local/bin/fwprep /opt/idroid/fwprep  # start-macos.sh asks this one for the table of devices
 
 echo "=== [5/6] Building 71 KB direct HDMI KMS/DRM viewer + installing web panel & services ==="
 mkdir -p /opt/idroid /opt/idroid/gpu/bin /opt/idroid/gpu/lib
 install -m 755 "$SCRIPT_DIR/mac-web-panel.py" /opt/idroid/mac-web-panel.py
 install -m 755 "$SCRIPT_DIR/start-macos.sh" /opt/idroid/start-macos.sh
-for f in webkit-plain.py learn-shaders.py set-network.py sound-link.py wifi-link.py; do
+for f in webkit-plain.py learn-shaders.py set-network.py sound-link.py wifi-link.py mac-admin.py power-end.sh; do
   install -m 755 "$SCRIPT_DIR/$f" "/opt/idroid/$f"
 done
 install -m 644 "$SCRIPT_DIR/hdmi-panel.c" /opt/idroid/hdmi-panel.c
 gcc -O2 -Wall -I"$SCRIPT_DIR/v3d" -I/usr/include/libdrm /opt/idroid/hdmi-panel.c -o /opt/idroid/hdmi-panel $(sdl2-config --cflags --libs) -ldrm -lEGL -lGLESv2 -lpthread -lm
+
+# The video decoder is built apart (video/build.sh); without it macOS decodes on the CPU
+[ -f "$SCRIPT_DIR/video/out/video-link" ] && install -m 755 "$SCRIPT_DIR/video/out/video-link" /opt/idroid/video-link
 
 install -m 644 "$SCRIPT_DIR/systemd/idroid-macos.service" /etc/systemd/system/idroid-macos.service
 install -m 644 "$SCRIPT_DIR/systemd/idroid-hdmi.service" /etc/systemd/system/idroid-hdmi.service

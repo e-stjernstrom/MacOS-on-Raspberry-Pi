@@ -1,0 +1,12 @@
+[Unit]
+Description=Sound of macOS on a USB, Bluetooth or HDMI device
+After=idroid-macos.service
+
+[Service]
+EnvironmentFile=-/boot/firmware/idroid.txt
+ExecStart=/opt/idroid/sound-link.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

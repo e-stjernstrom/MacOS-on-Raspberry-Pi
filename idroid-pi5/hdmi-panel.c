@@ -160,6 +160,7 @@ static struct {
     uint32_t gen, pid, fb[MG_GPU_BUFS];
     struct { uint32_t fb, handle; } cur[3];
     unsigned cur_at;
+    uint32_t sdl_fb;  // SDL's own last picture, for the way back
     int pending, live;  // pending: a change is under way; live: this is what the screen shows
     unsigned next;
 } k = { .fd = -1 };
@@ -322,8 +323,15 @@ static void scan_stop(void) {
     drmModeAtomicReq *q = drmModeAtomicAlloc();
     if (q) {
         layer(q, &k.ptr, 0, 0, 0, (SDL_Rect){ 0 });
-        drmModeAtomicCommit(k.fd, q, 0, NULL);
+        // SDL changes pictures with a call that refuses another pixel format than the one shown (-22, for good, and the
+        // screen kept macOS's last frame): so its own picture goes back first.
+        if (k.sdl_fb) layer(q, &k.pic, k.sdl_fb, k.w, k.h, (SDL_Rect){ 0, 0, (int)k.w, (int)k.h });
+        const int rc = drmModeAtomicCommit(k.fd, q, 0, NULL);
         drmModeAtomicFree(q);
+        if (rc || !k.sdl_fb) {
+            fprintf(stderr, "[hdmi-panel] the screen could not be given back; starting again\n");
+            exit(1);  // systemd starts it anew
+        }
     }
     k.live = 0;
 }
@@ -602,7 +610,11 @@ int main(int argc, char **argv) {
         static uint32_t kimg = 0, kmoves = 0, kw = 0, kh = 0, kseq = 0, ktick = 0;
         if (s && scan_ready(win, s)) {
             struct mg_shown *sw = (struct mg_shown *)s;
-            if (!k.live) SDL_Delay(40), scan_events(0);  // SDL's last picture is through
+            if (!k.live) {  // SDL's last picture is through; which one it is, for the way back
+                SDL_Delay(40); scan_events(0);
+                drmModePlanePtr p = drmModeGetPlane(k.fd, k.pic.id);
+                if (p) { k.sdl_fb = p->fb_id; drmModeFreePlane(p); }
+            }
             const int was = k.pending;
             scan_events(k.pending ? 2 : 0);
             if (was && !k.pending) __atomic_store_n(&sw->scan_now, k.next, __ATOMIC_SEQ_CST);

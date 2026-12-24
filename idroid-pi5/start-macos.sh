@@ -27,10 +27,11 @@ export WIFI MACOS_DHCP
 pkill -f '^python3 /opt/idroid/wifi-link.py' 2>/dev/null || true
 pkill -f 'bash -c.*malum_gpud' 2>/dev/null || true  # the restart loops first
 pkill -f 'bash -c.*gpu-host ended' 2>/dev/null || true
+pkill -f 'bash -c.*video-link ended' 2>/dev/null || true
 for p in /proc/[0-9]*; do
   exe=$(readlink -f "$p/exe" 2>/dev/null || true)
   case "$exe" in
-    /usr/local/bin/ikernel*|/opt/idroid/gpu/bin/gpu-host*|/opt/idroid/gpu-host*|/opt/idroid/malum_gpud*)
+    /usr/local/bin/ikernel*|/opt/idroid/gpu/bin/gpu-host*|/opt/idroid/gpu-host*|/opt/idroid/malum_gpud*|/opt/idroid/video-link*)
       kill -9 "${p#/proc/}" 2>/dev/null || true
       ;;
   esac
@@ -63,6 +64,8 @@ if ! mountpoint -q $SHM; then rm -rf "${SHM:?}"/*; mount -t tmpfs -o size=3G,mod
 
 # macOS gets the Pi's network address; Wi-Fi may still be connecting, so wait for it a little
 python3 /opt/idroid/set-network.py /opt/idroid/root 20 || true
+# the account may change the system's settings and use sudo, with its own password (once: System Settings can take that away again)
+[ -f /opt/idroid/mac-admin.py ] && { python3 /opt/idroid/mac-admin.py /opt/idroid/root /opt/idroid/mac-admin.done || true; }
 
 # The Apple menu and the program's menus are drawn by MenuBarAgent, which launchd starts only with this switch on
 # (iDroid's preparation turns it off). MENU_AGENT=0 in idroid.txt: off again.
@@ -83,6 +86,27 @@ if have != want:
 PYEOF
 
 R=/opt/idroid/root
+
+# Newer kernels give every machine its own serial number and identifier. macOS keeps settings and keychains under that
+# identifier: a system set up before keeps the one it was set up with (once; a new system gets its own).
+ID=$R/private/var/db/idroid/device-identity
+if [ ! -e /opt/idroid/identity.kept ] && ls -d "$R"/Users/*/Library/Keychains/6B0E3C9A-1D27-4F2A-9C11-D27A00000001 >/dev/null 2>&1; then
+  mkdir -p "${ID%/*}"
+  printf '%s\n' serial=C02MAC00IDRD mlb=C07D27000000000AB uuid=6B0E3C9A-1D27-4F2A-9C11-D27A00000001 ecid=001A2B3C4D5E7001 \
+    mac_wifi=02:D2:7A:00:00:01 mac_bt=02:D2:7A:00:00:02 mac_eth=02:D2:7A:00:00:03 > "$ID"
+fi
+touch /opt/idroid/identity.kept
+
+# The table of macOS's devices (disks, screen, battery) is made by fwprep, and each ikernel needs the one of its time: with the
+# wrong one macOS finds its disks not mounted and asks for a restart again and again. A newer ikernel names the disks disk1 and
+# disk2. The first table is kept, so an older ikernel can be put back.
+T=$R/System/Library/Caches/idroid; K=/opt/idroid/registry.first
+if grep -aqF /dev/disk2s3 /usr/local/bin/ikernel; then
+  [ -d $K ] || cp -a $T $K
+  [ -x /opt/idroid/fwprep ] && /opt/idroid/fwprep registry -root $R
+elif [ -d $K ] && ! cmp -s $K/registry.version $T/registry.version; then
+  rm -rf $T && cp -a $K $T && echo "registry: the first one is back, for this older ikernel"
+fi
 export WIFI="${WIFI:-1}"
 # Programs that were made unrunnable (mode 000) but kept their entry in launchd's list: whoever asks one of them waits for
 # ever, Finder's icon thread for one. What Finder needs runs again; the others leave the list, so asking fails at once.
@@ -124,9 +148,13 @@ for folder, labels in BACK.items():
         if k in jobs or not os.path.isfile(o): continue
         jobs[k] = plistlib.load(open(o, "rb")); shutil.copy(o, root + k); back += 1
 # After login no program is the active one, and the menu bar shows only when one is: Finder is made active once.
+# A Dock that starts while the Pi is still busy with the login draws itself as glass: no grey background and no dots under the
+# programs that run, although "Reduce transparency" is on. One that starts later is right. What it misses at first is not known
+# yet, so it is started once more when the Pi's GPU program has all its shaders (the file settled, below). DOCK_AGAIN=0 leaves it.
+AGAIN = "" if os.environ.get("DOCK_AGAIN") == "0" else "; i=0; while [ $i -lt 180 ] && ! [ -e /private/tmp/idroid-settled ]; do i=$((i+1)); sleep 1; done; /usr/bin/killall Dock"
 k = "/System/Library/LaunchAgents/dev.idroid.activate.plist"
 job = {"Label": "dev.idroid.activate", "RunAtLoad": True, "LimitLoadToSessionType": "Aqua", "ProgramArguments": ["/bin/sh", "-c",
-       "i=0; while [ $i -lt 60 ]; do i=$((i+1)); if /usr/bin/lsappinfo list | /usr/bin/grep -q com.apple.finder; then /usr/bin/open -b com.apple.finder && exit 0; fi; sleep 1; done"]}
+       "i=0; while [ $i -lt 60 ]; do i=$((i+1)); if /usr/bin/lsappinfo list | /usr/bin/grep -q com.apple.finder; then /usr/bin/open -b com.apple.finder && break; fi; sleep 1; done" + AGAIN]}
 if jobs.get(k) != job:
     jobs[k] = job; back += 1
     with open(root + k, "wb") as f: plistlib.dump(job, f)
@@ -307,6 +335,10 @@ if [ "$GPU_MODE" = "v3d" ]; then
   fi
 fi
 
+# Sound: the driver that shows each sound device of the Pi in macOS, and the service at its other end
+D=$R/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio
+[ -f /opt/idroid/iDroidAudio ] && [ -f "$D" ] && ! cmp -s /opt/idroid/iDroidAudio "$D" && install -m 755 /opt/idroid/iDroidAudio "$D" && echo "sound: driver installed"
+systemctl --no-block try-restart idroid-sound.service 2>/dev/null || true
 NET=()
 if [ "$WIFI" != 0 ]; then  # ikernel makes the socket; only root may use it, for passwords pass through
   install -d -m 700 /run/idroid; rm -f /run/idroid/wifi.sock; NET=(--wifi-socket /run/idroid/wifi.sock)
@@ -335,7 +367,11 @@ if [ "$GPU_MODE" = "v3d" ]; then
   fi
   if [ -n "$APP_METAL" ] && [ -x "$HOST" ] && [ -d /opt/idroid/root/System/Library/Extensions/reims-graphics.bundle ]; then
     # When it loses the GPU it ends and is started again; the programs that drew with it end too, and macOS starts its own again
-    env "${HOST_ENV[@]}" RVG_EXIT_WHEN_LOST=1 setsid nice -n 5 bash -c '
+    # What it has translated and compiled is kept here: a system service has no HOME, and without one each start does it all again
+    mkdir -p /opt/idroid/app-cache
+    # with the file keep-shaders there, the driver keeps what each compile gets (for work on the compiler)
+    [ -e /opt/idroid/keep-shaders ] && mkdir -p /opt/idroid/app-cache/keep && HOST_ENV+=(V3DV_KEEP=/opt/idroid/app-cache/keep)
+    env HOME=/opt/idroid/app-cache MESA_SHADER_CACHE_DIR=/opt/idroid/app-cache "${HOST_ENV[@]}" RVG_EXIT_WHEN_LOST=1 REIMS_VGPU_LOG=warn setsid nice -n 5 bash -c '
       for n in $(seq 1 50); do rm -f /tmp/idroid-gpu.sock; "$0" --surface-ram 64 /tmp/idroid-gpu.sock; echo "gpu-host ended ($?), start $n"; sleep 0.3; done
     ' "$HOST" </dev/null >/opt/idroid/gpu-host.log 2>&1 &
     echo $! > /opt/idroid/gpu-host.pid
@@ -355,9 +391,24 @@ if [ "$GPU_MODE" = "v3d" ]; then
     echo "$MADE_BY" > /opt/idroid/icons.made-by; echo "icons: will be made again"
   fi
 
+  rm -f /opt/idroid/root/private/tmp/idroid-settled
+  setsid bash -c 'from=$(stat -c %s "$0" 2>/dev/null || echo 0); for n in $(seq 1 170); do sleep 1
+    if command tail -c +$((from + 1)) "$0" | grep -aq "^warmed "; then sleep 3; touch "$1"; exit; fi; done; touch "$1"' \
+    /opt/idroid/malum_gpud.log /opt/idroid/root/private/tmp/idroid-settled </dev/null >/dev/null 2>&1 &
+
+  # Video: HEVC is decoded by the Pi 5's own decoder (moving wallpaper, screen saver, QuickTime Player, Photos, Safari).
+  # HEVC=0 leaves it to macOS, on the CPU. The program is started again when it ends; without it macOS decodes by itself.
+  VIDEO=()
+  if [ "${HEVC:-1}" != 0 ] && [ -x /opt/idroid/video-link ] && [ -c /dev/video19 ] && grep -aq -- --hevc-decoder /usr/local/bin/ikernel; then
+    setsid bash -c 'for n in $(seq 1 50); do /opt/idroid/video-link /opt/idroid/avc.sock; echo "video-link ended ($?), start $n"; sleep 1; done' \
+      </dev/null >/opt/idroid/video-link.log 2>&1 &
+    VIDEO=(--hevc-decoder); echo "video: HEVC by the Pi's decoder"
+  fi
+
   setsid /usr/local/bin/ikernel \
     --root /opt/idroid/root \
     --v3d \
+    ${VIDEO[@]+"${VIDEO[@]}"} \
     ${ICONS[@]+"${ICONS[@]}"} \
     --panel "$SCREEN" \
     --panel-port 27042 \

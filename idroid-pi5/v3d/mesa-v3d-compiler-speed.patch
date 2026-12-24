@@ -1,0 +1,1155 @@
+Compiler of the Pi's graphics driver: less time and memory for large shaders.
+
+Measured with 323 shaders kept from macOS: the results are the same bit for bit, all together take 81 s instead of
+256 s, the largest (a particle effect, 52,000 instructions) 18.6 s instead of 62 s and 513 MB instead of 1,195 MB.
+Apply after mesa-v3d-partial-tiles, mesa-v3d-read-only-ssbo and mesa-v3dv-metal. `docs/graphics.md` explains the parts.
+
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 9c5dbd64..a7f12804 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -5439,6 +5439,7 @@ v3d_nir_to_vir(struct v3d_compile *c)
+         sched_flags(c);
+ 
+         vir_check_payload_w(c);
++        vir_compact_temps(c);
+ 
+         /* XXX perf: On VC4, we do a VIR-level instruction scheduling here.
+          * We used that on that platform to pipeline TMU writes and reduce the
+@@ -5468,6 +5469,10 @@ v3d_nir_to_vir(struct v3d_compile *c)
+         if (c->probe_only) {
+                 vir_calculate_live_intervals(c);
+                 c->max_pressure = vir_get_max_temps(c);
++                /* Several of these wait while one allocates registers; the
++                 * one that goes on works its intervals out again.
++                 */
++                vir_free_live_intervals(c);
+                 return;
+         }
+ 
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index d8a5b153..4a69517b 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1219,6 +1219,8 @@ enum v3d_qpu_output_pack vir_get_pack(struct qinst *inst);
+ 
+ struct qreg vir_get_temp(struct v3d_compile *c);
+ void vir_calculate_live_intervals(struct v3d_compile *c);
++void vir_free_live_intervals(struct v3d_compile *c);
++void vir_compact_temps(struct v3d_compile *c);
+ void vir_update_live_intervals_after_spill(struct v3d_compile *c,
+                                            uint32_t num_temps_before_spills);
+ int vir_get_nsrc(struct qinst *inst);
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 13eb773c..ea1a1ff0 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1347,6 +1347,63 @@ v3d_nir_lower_fs_late(struct v3d_compile *c)
+         NIR_PASS(_, c->s, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
+ }
+ 
++/* Numbers the temps that the program still uses without gaps, in the same
++ * order. The optimizer leaves most of the first numbers unused, while the
++ * liveness sets grow with the count and the interference graph with its square.
++ */
++void
++vir_compact_temps(struct v3d_compile *c)
++{
++        const uint32_t none = UINT32_MAX;
++        uint32_t *map = ralloc_array(NULL, uint32_t, c->num_temps);
++        memset(map, 0xff, sizeof(*map) * c->num_temps);
++
++        /* A shader with memory of its own has it before any spill. */
++        if (c->spill_base.file == QFILE_TEMP)
++                map[c->spill_base.index] = 0;
++
++        vir_for_each_inst_inorder(inst, c) {
++                if (inst->dst.file == QFILE_TEMP)
++                        map[inst->dst.index] = 0;
++                for (int i = 0; i < vir_get_nsrc(inst); i++) {
++                        if (inst->src[i].file == QFILE_TEMP)
++                                map[inst->src[i].index] = 0;
++                }
++        }
++
++        uint32_t count = 0;
++        for (uint32_t t = 0; t < c->num_temps; t++) {
++                if (map[t] == none)
++                        continue;
++                map[t] = count;
++                c->defs[count] = c->defs[t];
++                if (BITSET_TEST(c->spillable, t))
++                        BITSET_SET(c->spillable, count);
++                else
++                        BITSET_CLEAR(c->spillable, count);
++                count++;
++        }
++
++        for (uint32_t t = count; t < c->num_temps; t++) {
++                c->defs[t] = NULL;
++                BITSET_SET(c->spillable, t);
++        }
++
++        vir_for_each_inst_inorder(inst, c) {
++                if (inst->dst.file == QFILE_TEMP)
++                        inst->dst.index = map[inst->dst.index];
++                for (int i = 0; i < vir_get_nsrc(inst); i++) {
++                        if (inst->src[i].file == QFILE_TEMP)
++                                inst->src[i].index = map[inst->src[i].index];
++                }
++        }
++
++        if (c->spill_base.file == QFILE_TEMP)
++                c->spill_base.index = map[c->spill_base.index];
++        c->num_temps = count;
++        ralloc_free(map);
++}
++
+ uint32_t
+ vir_get_max_temps(struct v3d_compile *c)
+ {
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index e91abd47..ce6d8a91 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -30,6 +30,8 @@
+ 
+ /* Keeps track of conditional / partial writes in a block */
+ struct partial_update_state {
++        /* The block this is about: what another block left does not count */
++        struct qblock *block;
+         /* Instruction doing a conditional or partial write */
+         struct qinst *inst;
+         /* Instruction that set the flags for the conditional write */
+@@ -124,7 +126,7 @@ vir_setup_use(struct v3d_compile *c, struct qblock *block, int ip,
+                 if (BITSET_TEST(block->defout, var)) {
+                         struct partial_update_state *state =
+                                 &partial_update_ht[var];
+-                        if (state->inst) {
++                        if (state->block == block && state->inst) {
+                                 if (vir_get_cond(inst) == vir_get_cond(state->inst) &&
+                                     flags_inst == state->flags_inst) {
+                                         return;
+@@ -197,6 +199,8 @@ vir_setup_def(struct v3d_compile *c, struct qblock *block, int ip,
+          *      is an effective full definition for liveness purposes.
+          */
+         struct partial_update_state *state = &partial_update[var];
++        if (state->block != block)
++                *state = (struct partial_update_state) { .block = block };
+ 
+         if (is_unconditional) {
+                 enum v3d_qpu_output_pack pack = vir_get_pack(inst);
+@@ -265,9 +269,6 @@ vir_setup_def_use(struct v3d_compile *c)
+         vir_for_each_block(block, c) {
+                 block->start_ip = ip;
+ 
+-                memset(partial_update, 0,
+-                       sizeof(struct partial_update_state) * c->num_temps);
+-
+                 struct qinst *flags_inst = NULL;
+ 
+                 vir_for_each_inst(inst, block) {
+@@ -388,24 +389,28 @@ static void
+ vir_compute_start_end(struct v3d_compile *c, int num_vars)
+ {
+         vir_for_each_block(block, c) {
+-                for (int i = 0; i < num_vars; i++) {
++                for (int w = 0; w < BITSET_WORDS(num_vars); w++) {
+                         /* We should've computed valid ranges for any temps used by
+                          * the program by the time we get here. If a temp doesn't
+                          *  have a valid range it means  it is not used at all.
+                          */
+-                        if (c->temp_end[i] == -1)
+-                                continue;
++                        BITSET_WORD in = block->live_in[w] & block->defin[w];
++                        BITSET_WORD out = block->live_out[w] & block->defout[w];
+ 
+-                        if (BITSET_TEST(block->live_in, i) &&
+-                            BITSET_TEST(block->defin, i)) {
++                        u_foreach_bit(b, in) {
++                                int i = w * BITSET_WORDBITS + b;
++                                if (c->temp_end[i] == -1)
++                                        continue;
+                                 c->temp_start[i] = MIN2(c->temp_start[i],
+                                                         block->start_ip);
+                                 c->temp_end[i] = MAX2(c->temp_end[i],
+                                                       block->start_ip);
+                         }
+ 
+-                        if (BITSET_TEST(block->live_out, i) &&
+-                            BITSET_TEST(block->defout, i)) {
++                        u_foreach_bit(b, out) {
++                                int i = w * BITSET_WORDBITS + b;
++                                if (c->temp_end[i] == -1)
++                                        continue;
+                                 c->temp_start[i] = MIN2(c->temp_start[i],
+                                                         block->end_ip);
+                                 c->temp_end[i] = MAX2(c->temp_end[i],
+@@ -548,6 +553,31 @@ vir_update_live_intervals_after_spill(struct v3d_compile *c,
+         c->live_intervals_valid = true;
+ }
+ 
++/* Gives back what vir_calculate_live_intervals() made. In a large program it
++ * is a good part of the compile's memory.
++ */
++void
++vir_free_live_intervals(struct v3d_compile *c)
++{
++        c->live_intervals_valid = false;
++        if (!c->temp_start)
++                return;
++
++        ralloc_free(c->temp_start);
++        ralloc_free(c->temp_end);
++        c->temp_start = NULL;
++        c->temp_end = NULL;
++
++        vir_for_each_block(block, c) {
++                ralloc_free(block->def);
++                ralloc_free(block->defin);
++                ralloc_free(block->defout);
++                ralloc_free(block->use);
++                ralloc_free(block->live_in);
++                ralloc_free(block->live_out);
++        }
++}
++
+ void
+ vir_calculate_live_intervals(struct v3d_compile *c)
+ {
+@@ -556,19 +586,7 @@ vir_calculate_live_intervals(struct v3d_compile *c)
+         /* We may be called more than once if we've rearranged the program to
+          * try to get register allocation to succeed.
+          */
+-        if (c->temp_start) {
+-                ralloc_free(c->temp_start);
+-                ralloc_free(c->temp_end);
+-
+-                vir_for_each_block(block, c) {
+-                        ralloc_free(block->def);
+-                        ralloc_free(block->defin);
+-                        ralloc_free(block->defout);
+-                        ralloc_free(block->use);
+-                        ralloc_free(block->live_in);
+-                        ralloc_free(block->live_out);
+-                }
+-        }
++        vir_free_live_intervals(c);
+ 
+         c->temp_start = rzalloc_array(c, int, c->num_temps);
+         c->temp_end = rzalloc_array(c, int, c->num_temps);
+@@ -597,5 +615,13 @@ vir_calculate_live_intervals(struct v3d_compile *c)
+ 
+         vir_compute_start_end(c, c->num_temps);
+ 
++        /* Only the data flow above needs these. */
++        vir_for_each_block(block, c) {
++                ralloc_free(block->def);
++                ralloc_free(block->use);
++                block->def = NULL;
++                block->use = NULL;
++        }
++
+         c->live_intervals_valid = true;
+ }
+diff --git a/src/broadcom/compiler/vir_opt_copy_propagate.c b/src/broadcom/compiler/vir_opt_copy_propagate.c
+index 4e1e2cc1..b05f06a5 100644
+--- a/src/broadcom/compiler/vir_opt_copy_propagate.c
++++ b/src/broadcom/compiler/vir_opt_copy_propagate.c
+@@ -32,6 +32,7 @@
+  * there's no killing to worry about.
+  */
+ 
++#include "util/u_dynarray.h"
+ #include "v3d_compiler.h"
+ 
+ static bool
+@@ -232,20 +233,30 @@ try_copy_prop(struct v3d_compile *c, struct qinst *inst, struct qinst **movs)
+         return progress;
+ }
+ 
++/* "active" lists the temps that have an entry in movs[], so that a kill looks
++ * at the few MOVs of this block rather than at every temp of the program.
++ */
+ static void
+-apply_kills(struct v3d_compile *c, struct qinst **movs, struct qinst *inst)
++apply_kills(struct qinst **movs, struct util_dynarray *active,
++            struct qinst *inst)
+ {
+         if (inst->dst.file != QFILE_TEMP)
+                 return;
+ 
+-        for (int i = 0; i < c->num_temps; i++) {
+-                if (movs[i] &&
+-                    (movs[i]->dst.index == inst->dst.index ||
+-                     (movs[i]->src[0].file == QFILE_TEMP &&
+-                      movs[i]->src[0].index == inst->dst.index))) {
+-                        movs[i] = NULL;
++        uint32_t *temps = active->data;
++        unsigned count = util_dynarray_num_elements(active, uint32_t);
++        for (unsigned i = 0; i < count;) {
++                struct qinst *mov = movs[temps[i]];
++                if (mov->dst.index == inst->dst.index ||
++                    (mov->src[0].file == QFILE_TEMP &&
++                     mov->src[0].index == inst->dst.index)) {
++                        movs[temps[i]] = NULL;
++                        temps[i] = temps[--count];
++                } else {
++                        i++;
+                 }
+         }
++        active->size = count * sizeof(uint32_t);
+ }
+ 
+ bool
+@@ -254,28 +265,35 @@ vir_opt_copy_propagate(struct v3d_compile *c)
+         bool progress = false;
+         struct qinst **movs;
+ 
+-        movs = ralloc_array(c, struct qinst *, c->num_temps);
++        movs = rzalloc_array(c, struct qinst *, c->num_temps);
+         if (!movs)
+                 return false;
+ 
++        struct util_dynarray active = UTIL_DYNARRAY_INIT;
++
+         vir_for_each_block(block, c) {
+                 /* The MOVs array tracks only available movs within the
+                  * block.
+                  */
+-                memset(movs, 0, sizeof(struct qinst *) * c->num_temps);
++                util_dynarray_foreach(&active, uint32_t, temp)
++                        movs[*temp] = NULL;
++                util_dynarray_clear(&active);
+ 
+                 c->cur_block = block;
+                 vir_for_each_inst(inst, block) {
+ 
+                         progress = try_copy_prop(c, inst, movs) || progress;
+ 
+-                        apply_kills(c, movs, inst);
++                        apply_kills(movs, &active, inst);
+ 
+-                        if (is_copy_mov(c->devinfo, inst))
++                        if (is_copy_mov(c->devinfo, inst)) {
+                                 movs[inst->dst.index] = inst;
++                                util_dynarray_append(&active, (uint32_t)inst->dst.index);
++                        }
+                 }
+         }
+ 
++        util_dynarray_fini(&active);
+         ralloc_free(movs);
+ 
+         return progress;
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index e7924a6a..c597aa24 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -21,6 +21,7 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include "util/u_qsort.h"
+ #include "util/ralloc.h"
+ #include "util/register_allocate.h"
+ #include "common/v3d_device_info.h"
+@@ -688,6 +689,57 @@ interferes(int32_t t0_start, int32_t t0_end, int32_t t1_start, int32_t t1_end)
+         return !(t0_start >= t1_end || t1_start >= t0_end);
+ }
+ 
++static int
++cmp_live_range_start(const void *a, const void *b, void *starts)
++{
++        const int *start = starts;
++        uint32_t ta = *(const uint32_t *)a, tb = *(const uint32_t *)b;
++        if (start[ta] != start[tb])
++                return start[ta] < start[tb] ? -1 : 1;
++        return ta < tb ? -1 : 1;
++}
++
++/* Adds an edge between each two temps that are live at the same time. Walks
++ * the live ranges in the order they start and compares each only with those
++ * that have not ended, rather than each with every other.
++ */
++static void
++add_live_range_interference(struct v3d_compile *c)
++{
++        uint32_t *order = ralloc_array(NULL, uint32_t, c->num_temps);
++        uint32_t *live = ralloc_array(order, uint32_t, c->num_temps);
++        uint32_t live_count = 0;
++
++        for (uint32_t i = 0; i < c->num_temps; i++)
++                order[i] = i;
++        util_qsort_r(order, c->num_temps, sizeof(*order),
++                     cmp_live_range_start, c->temp_start);
++
++        for (uint32_t k = 0; k < c->num_temps; k++) {
++                uint32_t t = order[k];
++                int start = c->temp_start[t], end = c->temp_end[t];
++
++                for (uint32_t i = 0; i < live_count;) {
++                        uint32_t other = live[i];
++                        if (c->temp_end[other] <= start) {
++                                live[i] = live[--live_count];
++                                continue;
++                        }
++                        if (interferes(c->temp_start[other], c->temp_end[other],
++                                       start, end)) {
++                                ra_add_node_interference(c->g,
++                                                         temp_to_node(c, other),
++                                                         temp_to_node(c, t));
++                        }
++                        i++;
++                }
++                if (end > start)
++                        live[live_count++] = t;
++        }
++
++        ralloc_free(order);
++}
++
+ /* Spill graph update:
+  *
+  * - Spill rewriting preserves the CFG and the relative order of unspilled
+@@ -1671,23 +1723,14 @@ v3d_register_allocate(struct v3d_compile *c)
+                                   choose_reg_class_for_temp(c, i));
+         }
+ 
+-        /* Add register interferences based on liveness data */
++        /* Flag nodes for unused temps, then add register interferences based
++         * on liveness data.
++         */
+         for (uint32_t i = 0; i < c->num_temps; i++) {
+-                /* And while we are here, let's also flag nodes for
+-                 * unused temps.
+-                 */
+                 if (c->temp_start[i] > c->temp_end[i])
+                         c->nodes.info[temp_to_node(c, i)].unused = true;
+-
+-                for (uint32_t j = i + 1; j < c->num_temps; j++) {
+-                        if (interferes(c->temp_start[i], c->temp_end[i],
+-                                       c->temp_start[j], c->temp_end[j])) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         temp_to_node(c, j));
+-                        }
+-                }
+         }
++        add_live_range_interference(c);
+ 
+         /* Debug option to force a bit of TMU spilling, for running
+          * across conformance tests to make sure that spilling works.
+diff --git a/src/broadcom/drm-shim/v3d_noop.c b/src/broadcom/drm-shim/v3d_noop.c
+index c22ca7fe..cc33e852 100644
+--- a/src/broadcom/drm-shim/v3d_noop.c
++++ b/src/broadcom/drm-shim/v3d_noop.c
+@@ -25,6 +25,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
++#include <unistd.h>
+ #include "drm-uapi/v3d_drm.h"
+ #include "drm-shim/drm_shim.h"
+ #include "util/log.h"
+@@ -187,6 +188,23 @@ v3d_ioctl_get_param(int fd, unsigned long request, void *arg)
+         return -1;
+ }
+ 
++/* Memory of another program: a buffer of the same size stands for it. */
++static int
++v3d_ioctl_prime_import(int fd, unsigned long request, void *arg)
++{
++        struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
++        struct drm_prime_handle *prime = arg;
++        off_t size = lseek(prime->fd, 0, SEEK_END);
++        struct drm_v3d_create_bo create = { .size = size > 0 ? size : 4096 };
++
++        (void)shim_fd;
++        v3d_ioctl_create_bo(fd, 0, &create);
++        prime->handle = create.handle;
++        return 0;
++}
++
++extern ioctl_fn_t core_ioctls[];
++
+ static ioctl_fn_t driver_ioctls[] = {
+         [DRM_V3D_SUBMIT_CL] = v3d_ioctl_noop,
+         [DRM_V3D_SUBMIT_TFU] = v3d_ioctl_noop,
+@@ -208,6 +226,7 @@ void
+ drm_shim_driver_init(void)
+ {
+         shim_device.driver_ioctls = driver_ioctls;
++        core_ioctls[_IOC_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)] = v3d_ioctl_prime_import;
+         shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
+ 
+         drm_shim_platform_device_setup("v3d", "/rdb/v3d", "brcm,2711-v3d");
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 2528844e..f5409cd6 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -47,6 +47,8 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_blend.h"
+ 
++#include <pthread.h>
++
+ static VkResult
+ compute_vpm_config(struct v3dv_pipeline *pipeline);
+ 
+@@ -1900,6 +1902,247 @@ v3dv_shader_variant_create(struct v3dv_device *device,
+    return variant;
+ }
+ 
++/* V3DV_KEEP=FOLDER writes what each compile gets (the key, then the shader) to
++ * a file, which v3dv_replay_compile() compiles again on any computer.
++ */
++static void
++keep_compile_input(const nir_shader *nir, const struct v3d_key *key, size_t key_size)
++{
++   const char *dir = os_get_option("V3DV_KEEP");
++   if (!dir)
++      return;
++
++   struct blob blob;
++   blob_init(&blob);
++   blob_write_uint32(&blob, key_size);
++   blob_write_bytes(&blob, key, key_size);
++   nir_serialize(&blob, nir, false);
++
++   blake3_hash hash;
++   _mesa_blake3_compute(blob.data, blob.size, hash);
++   char name[2 * BLAKE3_OUT_LEN + 1];
++   _mesa_blake3_format(name, hash);
++   char path[512];
++   snprintf(path, sizeof(path), "%s/%d-%.16s.nir", dir, nir->info.stage, name);
++   FILE *f = fopen(path, "wx");
++   if (f) {
++      fwrite(blob.data, 1, blob.size, f);
++      fclose(f);
++   }
++   blob_finish(&blob);
++}
++
++#ifdef V3DV_REPLAY
++/* Compiles a file of keep_compile_input() for V3D 7.1.10; returns the time in ms. */
++static int
++v3dv_replay_compile(const char *path, uint32_t out[6])
++{
++   FILE *f = fopen(path, "rb");
++   if (!f)
++      return -1;
++   fseek(f, 0, SEEK_END);
++   size_t size = ftell(f);
++   rewind(f);
++   void *data = malloc(size);
++   size = fread(data, 1, size, f);
++   fclose(f);
++
++   static struct v3d_device_info info;
++   static const struct v3d_compiler *compiler;
++   if (!compiler) {
++      info = (struct v3d_device_info) {
++         .ver = 71, .rev = 10, .vpm_size = 8 * 8192, .qpu_count = 16,
++         .page_size = 16384, .max_render_targets = 8,
++         .max_framebuffer_size = 7680, .clipper_xy_granularity = 64.0f,
++         .cle_readahead = 1024,
++      };
++      glsl_type_singleton_init_or_ref();
++      compiler = v3d_compiler_init(&info, MAX_INLINE_UNIFORM_BUFFERS);
++   }
++
++   struct blob_reader r;
++   blob_reader_init(&r, data, size);
++   uint32_t key_size = blob_read_uint32(&r);
++   struct v3d_key *key = malloc(key_size);
++   blob_copy_bytes(&r, key, key_size);
++   nir_shader *nir = nir_deserialize(NULL, v3dv_pipeline_get_nir_options(&info), &r);
++
++   if (getenv("V3DV_REPLAY_PRINT"))
++      nir_print_shader(nir, stdout);
++
++   struct v3d_prog_data *prog_data = NULL;
++   uint32_t qpu_size = 0;
++   int64_t start = os_time_get_nano();
++   uint64_t *qpu = v3d_compile(compiler, key, &prog_data, nir, shader_debug_output,
++                               NULL, 0, 0, &qpu_size);
++   int ms = (os_time_get_nano() - start) / 1000000;
++   out[0] = qpu_size / 8;
++   out[1] = qpu ? prog_data->threads : 0;
++   out[2] = qpu ? prog_data->tmu_spills : 0;
++   out[3] = qpu ? prog_data->tmu_fills : 0;
++   out[4] = qpu ? prog_data->spill_size : 0;
++   out[5] = qpu ? _mesa_hash_data(qpu, qpu_size) : 0;
++   free(qpu);
++   ralloc_free(prog_data);
++   ralloc_free(nir);
++   free(key);
++   free(data);
++   return ms;
++}
++
++/* V3DV_REPLAY="FILE FILE..." in the environment of a program that loads this */
++static void __attribute__((constructor))
++v3dv_replay(void)
++{
++   char *files = getenv("V3DV_REPLAY");
++   if (!files)
++      return;
++   for (char *f = strtok(files, " "); f; f = strtok(NULL, " ")) {
++      uint32_t o[6];
++      int ms = v3dv_replay_compile(f, o);
++      printf("%-26s %7d ms %6u instr %u threads %5u spills %5u fills %6u bytes %08x\n",
++             strrchr(f, '/') + 1, ms, o[0], o[1], o[2], o[3], o[4], o[5]);
++      fflush(stdout);
++   }
++   _exit(0);
++}
++#endif
++
++/* Compiles of large shaders that run now or ended lately, by their input.
++ *
++ * A pipeline is often made more than once with the same shaders: once for each
++ * render pass form, once for triangles and once for lines. The pipeline cache
++ * knows only what is finished, so makes that run side by side each compiled
++ * the same shader. For a shader of 50,000 instructions that is a minute of CPU
++ * and hundreds of megabytes each. Here the second one waits for the first and
++ * takes a copy of what it made. The second one may come a minute later, so
++ * the results that took longest to make stay longest.
++ */
++#define SHARED_COMPILES 8
++/* NIR values from which a compile is worth sharing. */
++#define SHARED_COMPILE_VALUES 1500
++
++struct shared_compile {
++   blake3_hash hash;
++   bool used, running;
++   /* Threads that will still read the result. */
++   unsigned waiting;
++   uint64_t last_use;
++   int64_t took_ms;
++   /* The variant, then its instructions; no data where the compile failed. */
++   struct blob result;
++};
++
++static pthread_mutex_t shared_compiles_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t shared_compiles_done = PTHREAD_COND_INITIALIZER;
++static struct shared_compile shared_compiles[SHARED_COMPILES];
++static uint64_t shared_compiles_clock;
++
++static struct v3dv_shader_variant *
++shared_compile_copy(struct v3dv_device *device, struct shared_compile *entry)
++{
++   if (!entry->result.data)
++      return NULL;
++
++   struct blob_reader reader;
++   blob_reader_init(&reader, entry->result.data, entry->result.size);
++   struct v3dv_shader_variant *variant =
++      v3dv_shader_variant_create_from_blob(device, &reader);
++   if (!variant)
++      return NULL;
++   const void *insts = blob_read_bytes(&reader, variant->qpu_insts_size);
++   variant->qpu_insts = reader.overrun ? NULL : malloc(variant->qpu_insts_size);
++   if (!variant->qpu_insts) {
++      v3dv_shader_variant_destroy(device, variant);
++      return NULL;
++   }
++   memcpy(variant->qpu_insts, insts, variant->qpu_insts_size);
++   return variant;
++}
++
++/* Returns the variant if another thread made it or is making it. Else returns
++ * NULL, and in *entry_out what shared_compile_end() must be told, or NULL where
++ * this compile is not shared.
++ */
++static struct v3dv_shader_variant *
++shared_compile_begin(struct v3dv_device *device, enum broadcom_shader_stage stage,
++                     const struct v3d_key *key, size_t key_size,
++                     const nir_shader *nir, struct shared_compile **entry_out)
++{
++   *entry_out = NULL;
++
++   struct blob input;
++   blob_init(&input);
++   blob_write_uint32(&input, stage);
++   blob_write_bytes(&input, key, key_size);
++   nir_serialize(&input, nir, true);
++   blake3_hash hash;
++   _mesa_blake3_compute(input.data, input.size, hash);
++   bool usable = !input.out_of_memory;
++   blob_finish(&input);
++   if (!usable)
++      return NULL;
++
++   struct v3dv_shader_variant *variant = NULL;
++   struct shared_compile *oldest = NULL;
++   pthread_mutex_lock(&shared_compiles_mutex);
++   for (int i = 0; i < SHARED_COMPILES; i++) {
++      struct shared_compile *entry = &shared_compiles[i];
++      if (entry->used && !memcmp(entry->hash, hash, sizeof(hash))) {
++         entry->waiting++;
++         while (entry->running)
++            pthread_cond_wait(&shared_compiles_done, &shared_compiles_mutex);
++         entry->waiting--;
++         entry->last_use = ++shared_compiles_clock;
++         variant = shared_compile_copy(device, entry);
++         goto out;
++      }
++      if (!entry->running && !entry->waiting &&
++          (!oldest || entry->took_ms / 500 < oldest->took_ms / 500 ||
++           (entry->took_ms / 500 == oldest->took_ms / 500 &&
++            entry->last_use < oldest->last_use)))
++         oldest = entry;
++   }
++
++   if (oldest) {
++      blob_finish(&oldest->result);
++      memset(oldest, 0, sizeof(*oldest));
++      memcpy(oldest->hash, hash, sizeof(hash));
++      oldest->used = oldest->running = true;
++      oldest->last_use = ++shared_compiles_clock;
++      *entry_out = oldest;
++   }
++
++out:
++   pthread_mutex_unlock(&shared_compiles_mutex);
++   return variant;
++}
++
++static void
++shared_compile_end(struct shared_compile *entry,
++                   const struct v3dv_shader_variant *variant, int64_t took_ms)
++{
++   struct blob result;
++   blob_init(&result);
++   if (variant) {
++      v3dv_shader_variant_write_to_blob(variant, &result);
++      blob_write_bytes(&result, variant->qpu_insts, variant->qpu_insts_size);
++   }
++   if (!variant || result.out_of_memory) {
++      blob_finish(&result);
++      memset(&result, 0, sizeof(result));
++   }
++
++   pthread_mutex_lock(&shared_compiles_mutex);
++   entry->result = result;
++   entry->took_ms = took_ms;
++   entry->running = false;
++   /* A failed compile may have run out of memory: the next one tries again. */
++   entry->used = result.data != NULL;
++   pthread_cond_broadcast(&shared_compiles_done);
++   pthread_mutex_unlock(&shared_compiles_mutex);
++}
++
+ /* For a given key, it returns the compiled version of the shader.  Returns a
+  * new reference to the shader_variant to the caller, or NULL.
+  *
+@@ -1940,6 +2183,21 @@ pipeline_compile_shader_variant(struct v3dv_pipeline_stage *p_stage,
+    struct v3d_prog_data *prog_data;
+    uint32_t prog_data_size = v3d_prog_data_size(gl_stage);
+ 
++   struct shared_compile *shared = NULL;
++   const unsigned values = nir_shader_get_entrypoint(p_stage->nir)->ssa_alloc;
++   if (values >= SHARED_COMPILE_VALUES &&
++       !(pipeline->flags & VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR)) {
++      struct v3dv_shader_variant *made =
++         shared_compile_begin(pipeline->device, p_stage->stage, key, key_size,
++                              p_stage->nir, &shared);
++      if (made) {
++         *out_vk_result = VK_SUCCESS;
++         p_stage->feedback.duration += os_time_get_nano() - stage_start;
++         return made;
++      }
++   }
++
++   keep_compile_input(p_stage->nir, key, key_size);
+    qpu_insts = v3d_compile(compiler,
+                            key, &prog_data,
+                            p_stage->nir,
+@@ -1947,6 +2205,18 @@ pipeline_compile_shader_variant(struct v3dv_pipeline_stage *p_stage,
+                            p_stage->program_id, 0,
+                            &qpu_insts_size);
+ 
++   int64_t took_ms = (os_time_get_nano() - stage_start) / 1000000;
++   if (took_ms >= 500 && qpu_insts) {
++      char thread[16] = "";
++      pthread_getname_np(pthread_self(), thread, sizeof(thread));
++      mesa_logi("slow shader: %s %s on %s took %d ms: %u instructions, %u threads, "
++                "%u spills, %u fills, %u bytes a thread",
++                broadcom_shader_stage_name(p_stage->stage),
++                p_stage->nir->info.name ? p_stage->nir->info.name : "", thread,
++                (int)took_ms, (unsigned)(qpu_insts_size / 8), prog_data->threads,
++                prog_data->tmu_spills, prog_data->tmu_fills, prog_data->spill_size);
++   }
++
+    struct v3dv_shader_variant *variant = NULL;
+ 
+    if (!qpu_insts) {
+@@ -1962,6 +2232,9 @@ pipeline_compile_shader_variant(struct v3dv_pipeline_stage *p_stage,
+                                     qpu_insts, qpu_insts_size,
+                                     out_vk_result);
+    }
++   if (shared)
++      shared_compile_end(shared, variant, took_ms);
++
+    /* At this point we don't need anymore the nir shader, but we are freeing
+     * all the temporary p_stage structs used during the pipeline creation when
+     * we finish it, so let's not worry about freeing the nir here.
+@@ -2231,6 +2504,11 @@ pipeline_compile_fragment_shader(struct v3dv_pipeline *pipeline,
+       NIR_PASS(_, p_stage_fs->nir, v3d_nir_lower_point_coord);
+    }
+ 
++   /* The compiler asks for lines only to give the position across the line. */
++   key.is_lines &= key.line_smoothing ||
++                   BITSET_TEST(p_stage_fs->nir->info.system_values_read,
++                               SYSTEM_VALUE_LINE_COORD);
++
+    VkResult vk_result;
+    pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT] =
+       pipeline_compile_shader_variant(p_stage_fs, &key.base, sizeof(key),
+@@ -2685,6 +2963,132 @@ pipeline_check_buffer_device_address(struct v3dv_pipeline *pipeline)
+    pipeline->uses_buffer_device_address = false;
+ }
+ 
++/* Size of a SPIR-V module from which only one pipeline at a time is made of
++ * it. The shader in its many forms takes hundreds of megabytes then, and the
++ * next make of the same pipeline finds it in the cache.
++ */
++#define HUGE_MODULE_SIZE 300000
++
++static pthread_mutex_t huge_pipeline_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static bool
++pipeline_is_huge(const struct v3dv_pipeline *pipeline)
++{
++   for (uint8_t stage = 0; stage < BROADCOM_SHADER_STAGES; stage++) {
++      const struct v3dv_pipeline_stage *p_stage = pipeline->stages[stage];
++      if (!p_stage)
++         continue;
++      if ((p_stage->module && p_stage->module->size >= HUGE_MODULE_SIZE) ||
++          (p_stage->module_info && p_stage->module_info->codeSize >= HUGE_MODULE_SIZE))
++         return true;
++   }
++   return false;
++}
++
++/* Makes the shaders of a graphics pipeline that the cache does not hold. */
++static VkResult
++pipeline_compile_graphics_stages(struct v3dv_pipeline *pipeline,
++                                 struct v3dv_pipeline_cache *cache,
++                                 const struct vk_graphics_pipeline_state *state,
++                                 const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                                 const VkAllocationCallbacks *pAllocator)
++{
++   VkResult vk_result;
++
++   /* Otherwise we try to get the NIR shaders (either from the original SPIR-V
++    * shader or the pipeline cache) and compile.
++    */
++   pipeline->shared_data =
++      v3dv_pipeline_shared_data_new_empty(pipeline->blake3, pipeline, true);
++   if (!pipeline->shared_data)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct v3dv_pipeline_stage *p_stage_vs = pipeline->stages[BROADCOM_SHADER_VERTEX];
++   struct v3dv_pipeline_stage *p_stage_fs = pipeline->stages[BROADCOM_SHADER_FRAGMENT];
++   struct v3dv_pipeline_stage *p_stage_gs = pipeline->stages[BROADCOM_SHADER_GEOMETRY];
++
++   p_stage_vs->feedback.flags |=
++      VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++   if (p_stage_gs)
++      p_stage_gs->feedback.flags |=
++         VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++   p_stage_fs->feedback.flags |=
++      VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++
++   if (!p_stage_vs->nir) {
++      vk_result = pipeline_stage_init_nir(p_stage_vs, pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++   if (p_stage_gs && !p_stage_gs->nir) {
++      vk_result = pipeline_stage_init_nir(p_stage_gs, pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++   if (!p_stage_fs->nir) {
++      vk_result = pipeline_stage_init_nir(p_stage_fs, pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++
++   /* Linking + pipeline lowerings */
++   if (p_stage_gs) {
++      link_shaders(p_stage_gs->nir, p_stage_fs->nir);
++      link_shaders(p_stage_vs->nir, p_stage_gs->nir);
++   } else {
++      link_shaders(p_stage_vs->nir, p_stage_fs->nir);
++   }
++
++   V3DV_FROM_HANDLE(v3dv_render_pass, pass, pCreateInfo->renderPass);
++   if (pass) {
++      struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
++      NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments, subpass);
++   }
++   pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
++   lower_fs_io(p_stage_fs->nir);
++
++   if (p_stage_gs) {
++      pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
++      lower_gs_io(p_stage_gs->nir);
++   }
++
++   pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
++   lower_vs_io(p_stage_vs->nir);
++
++   /* Compiling to vir */
++
++   /* We should have got all the variants or no variants from the cache */
++   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT]);
++   vk_result = pipeline_compile_fragment_shader(pipeline, pAllocator,
++                                                state);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
++
++   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY] &&
++          !pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN]);
++
++   if (p_stage_gs) {
++      vk_result =
++         pipeline_compile_geometry_shader(pipeline, pAllocator);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++
++   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX] &&
++          !pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX_BIN]);
++
++   vk_result = pipeline_compile_vertex_shader(pipeline, pAllocator, pCreateInfo);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
++
++   if (!upload_assembly(pipeline))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   v3dv_pipeline_cache_upload_pipeline(pipeline, cache);
++
++   return VK_SUCCESS;
++}
++
+ /*
+  * It compiles a pipeline. Note that it also allocate internal object, but if
+  * some allocations success, but other fails, the method is not freeing the
+@@ -2854,97 +3258,24 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    if (pipeline->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
+-   /* Otherwise we try to get the NIR shaders (either from the original SPIR-V
+-    * shader or the pipeline cache) and compile.
+-    */
+-   pipeline->shared_data =
+-      v3dv_pipeline_shared_data_new_empty(pipeline->blake3, pipeline, true);
+-   if (!pipeline->shared_data)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-
+-   struct v3dv_pipeline_stage *p_stage_vs = pipeline->stages[BROADCOM_SHADER_VERTEX];
+-   struct v3dv_pipeline_stage *p_stage_fs = pipeline->stages[BROADCOM_SHADER_FRAGMENT];
+-   struct v3dv_pipeline_stage *p_stage_gs = pipeline->stages[BROADCOM_SHADER_GEOMETRY];
+-
+-   p_stage_vs->feedback.flags |=
+-      VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+-   if (p_stage_gs)
+-      p_stage_gs->feedback.flags |=
+-         VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+-   p_stage_fs->feedback.flags |=
+-      VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+-
+-   if (!p_stage_vs->nir) {
+-      vk_result = pipeline_stage_init_nir(p_stage_vs, pipeline, cache);
+-      if (vk_result != VK_SUCCESS)
+-         return vk_result;
+-   }
+-   if (p_stage_gs && !p_stage_gs->nir) {
+-      vk_result = pipeline_stage_init_nir(p_stage_gs, pipeline, cache);
+-      if (vk_result != VK_SUCCESS)
+-         return vk_result;
+-   }
+-   if (!p_stage_fs->nir) {
+-      vk_result = pipeline_stage_init_nir(p_stage_fs, pipeline, cache);
+-      if (vk_result != VK_SUCCESS)
+-         return vk_result;
+-   }
+-
+-   /* Linking + pipeline lowerings */
+-   if (p_stage_gs) {
+-      link_shaders(p_stage_gs->nir, p_stage_fs->nir);
+-      link_shaders(p_stage_vs->nir, p_stage_gs->nir);
+-   } else {
+-      link_shaders(p_stage_vs->nir, p_stage_fs->nir);
+-   }
+-
+-   V3DV_FROM_HANDLE(v3dv_render_pass, pass, pCreateInfo->renderPass);
+-   if (pass) {
+-      struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
+-      NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments, subpass);
+-   }
+-   pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
+-   lower_fs_io(p_stage_fs->nir);
+-
+-   if (p_stage_gs) {
+-      pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
+-      lower_gs_io(p_stage_gs->nir);
+-   }
+-
+-   pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
+-   lower_vs_io(p_stage_vs->nir);
+-
+-   /* Compiling to vir */
+-
+-   /* We should have got all the variants or no variants from the cache */
+-   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT]);
+-   vk_result = pipeline_compile_fragment_shader(pipeline, pAllocator,
+-                                                state);
+-   if (vk_result != VK_SUCCESS)
+-      return vk_result;
+-
+-   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY] &&
+-          !pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN]);
+-
+-   if (p_stage_gs) {
+-      vk_result =
+-         pipeline_compile_geometry_shader(pipeline, pAllocator);
+-      if (vk_result != VK_SUCCESS)
+-         return vk_result;
++   const bool huge = pipeline_is_huge(pipeline);
++   if (huge) {
++      pthread_mutex_lock(&huge_pipeline_mutex);
++      if (!needs_executable_info) {
++         bool cache_hit;
++         pipeline->shared_data =
++            v3dv_pipeline_cache_search_for_pipeline(cache, pipeline->blake3,
++                                                    &cache_hit);
++      }
+    }
+-
+-   assert(!pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX] &&
+-          !pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX_BIN]);
+-
+-   vk_result = pipeline_compile_vertex_shader(pipeline, pAllocator, pCreateInfo);
++   vk_result = pipeline->shared_data ? VK_SUCCESS :
++      pipeline_compile_graphics_stages(pipeline, cache, state, pCreateInfo,
++                                       pAllocator);
++   if (huge)
++      pthread_mutex_unlock(&huge_pipeline_mutex);
+    if (vk_result != VK_SUCCESS)
+       return vk_result;
+ 
+-   if (!upload_assembly(pipeline))
+-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-
+-   v3dv_pipeline_cache_upload_pipeline(pipeline, cache);
+-
+  success:
+ 
+    pipeline_check_buffer_device_address(pipeline);
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 46a03b1a..c2f4f29a 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -537,6 +537,14 @@ v3dv_shader_variant_create(struct v3dv_device *device,
+                            uint32_t qpu_insts_size,
+                            VkResult *out_vk_result);
+ 
++struct v3dv_shader_variant *
++v3dv_shader_variant_create_from_blob(struct v3dv_device *device,
++                                     struct blob_reader *blob);
++
++bool
++v3dv_shader_variant_write_to_blob(const struct v3dv_shader_variant *variant,
++                                  struct blob *blob);
++
+ void
+ v3dv_shader_variant_destroy(struct v3dv_device *device,
+                             struct v3dv_shader_variant *variant);
+diff --git a/src/broadcom/vulkan/v3dv_pipeline_cache.c b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+index 580b2f2c..97518194 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -543,9 +543,9 @@ serialized_nir_create_from_blob(struct v3dv_pipeline_cache *cache,
+    return snir;
+ }
+ 
+-static struct v3dv_shader_variant*
+-shader_variant_create_from_blob(struct v3dv_device *device,
+-                                struct blob_reader *blob)
++struct v3dv_shader_variant *
++v3dv_shader_variant_create_from_blob(struct v3dv_device *device,
++                                     struct blob_reader *blob)
+ {
+    VkResult result;
+ 
+@@ -633,7 +633,7 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+    for (uint8_t count = 0; count < variant_count; count++) {
+       uint8_t stage = blob_read_uint8(blob);
+       struct v3dv_shader_variant *variant =
+-         shader_variant_create_from_blob(cache->device, blob);
++         v3dv_shader_variant_create_from_blob(cache->device, blob);
+       variants[stage] = variant;
+    }
+ 
+@@ -897,9 +897,9 @@ v3dv_MergePipelineCaches(VkDevice device,
+    return VK_SUCCESS;
+ }
+ 
+-static bool
+-shader_variant_write_to_blob(const struct v3dv_shader_variant *variant,
+-                             struct blob *blob)
++bool
++v3dv_shader_variant_write_to_blob(const struct v3dv_shader_variant *variant,
++                                  struct blob *blob)
+ {
+    blob_write_uint32(blob, variant->stage);
+ 
+@@ -971,7 +971,7 @@ v3dv_pipeline_shared_data_write_to_blob(const struct v3dv_pipeline_shared_data *
+          continue;
+ 
+       blob_write_uint8(blob, stage);
+-      if (!shader_variant_write_to_blob(cache_entry->variants[stage], blob))
++      if (!v3dv_shader_variant_write_to_blob(cache_entry->variants[stage], blob))
+          return false;
+ 
+       total_assembly_size += cache_entry->variants[stage]->qpu_insts_size;
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index fdea4bc7..e4c87275 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -526,14 +526,14 @@ ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ static void
+ ra_set_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_SET(g->adjacency, index);
+ }
+ 
+ static void
+ ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_CLEAR(g->adjacency, index);
+ }
+ 
+@@ -635,7 +635,10 @@ ra_resize_interference_graph(struct ra_graph *g, unsigned int count)
+ {
+    g->count = count;
+    if (count > g->alloc)
+-      ra_realloc_interference_graph(g, g->alloc * 2);
++      /* The adjacency bits grow with the square of this: 64k nodes take
++       * 256 MB and twice as many nodes 1 GB. So large graphs grow by less.
++       */
++      ra_realloc_interference_graph(g, g->alloc + MIN2(g->alloc, MAX2(g->alloc / 8, 4096)));
+ }
+ 
+ void ra_set_select_reg_callback(struct ra_graph *g,
